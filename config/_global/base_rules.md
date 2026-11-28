@@ -1,0 +1,3 @@
+- Giữ nguyên tuyệt đối mọi mã định dạng [T0], [T1]... đúng vị trí.
+- Dịch tự nhiên theo văn phong tiếng Việt, không dịch word-by-word.
+- Không tự ý thêm dấu chấm cuối câu nếu câu gốc là tiêu đề hoặc tên vật phẩm ngắn.
