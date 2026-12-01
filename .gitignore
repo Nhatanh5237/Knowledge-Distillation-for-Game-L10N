@@ -3,7 +3,7 @@
 *.key
 *.pem
 data/input/**/*.csv
-data/output/
+data/output/*
 checkpoint_*.csv
 !data/input/.gitkeep
 !data/output/.gitkeep
@@ -17,8 +17,7 @@ env/
 .venv/
 .ipynb_checkpoints/
 */.ipynb_checkpoints/
-.vscode/*
-!.vscode/settings.json
+.vscode/
 .DS_Store
 Thumbs.db
 desktop.ini
