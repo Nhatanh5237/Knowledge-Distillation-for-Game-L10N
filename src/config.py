@@ -8,9 +8,9 @@ load_dotenv()
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 PRIMARY_MODEL = "gemini-3.5-flash-lite"
-FALLBACK_MODEL = "gemini-2.5-flash-lite"
+FALLBACK_MODEL = "gemini-3.6-flash"
 
-BATCH_SIZE = 20
+BATCH_SIZE = 30
 SLEEP_BETWEEN_BATCHES = 2.0
 
 
@@ -23,7 +23,7 @@ class ProjectConfig:
             self.project_name = os.path.basename(input_folder.strip("/\\"))
             self.input_dir = os.path.join(BASE_DIR, "data", "input", self.project_name)
 
-        self.global_config_dir = os.path.join(BASE_DIR, "config", "_global")
+        self.global_config_dir = os.path.join(BASE_DIR, "config", "global")
         self.output_dir = os.path.join(BASE_DIR, "data", "output", self.project_name)
 
         os.makedirs(self.input_dir, exist_ok=True)
