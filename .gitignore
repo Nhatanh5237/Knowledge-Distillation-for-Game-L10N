@@ -2,7 +2,7 @@
 .env.*
 *.key
 *.pem
-data/input/**/*.csv
+data/input/*
 data/output/*
 checkpoint_*.csv
 !data/input/.gitkeep

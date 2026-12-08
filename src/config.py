@@ -1,6 +1,7 @@
 import os
 import glob
 import json
+import shutil
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -12,6 +13,7 @@ FALLBACK_MODEL = "gemini-3.6-flash"
 
 BATCH_SIZE = 30
 SLEEP_BETWEEN_BATCHES = 2.0
+MAX_HISTORY_FILES = 5  # Số lượng bản lịch sử tối đa giữ lại trong history/ và benchmarks/
 
 
 class ProjectConfig:
@@ -26,9 +28,22 @@ class ProjectConfig:
         self.global_config_dir = os.path.join(BASE_DIR, "config", "global")
         self.output_dir = os.path.join(BASE_DIR, "data", "output", self.project_name)
 
-        os.makedirs(self.input_dir, exist_ok=True)
-        os.makedirs(self.output_dir, exist_ok=True)
-        os.makedirs(self.global_config_dir, exist_ok=True)
+        # Phân tách thư mục con giúp output của mọi dự án luôn gọn gàng
+        self.latest_dir = os.path.join(self.output_dir, "latest")
+        self.history_dir = os.path.join(self.output_dir, "history")
+        self.packs_dir = os.path.join(self.output_dir, "knowledge_packs")
+        self.benchmarks_dir = os.path.join(self.output_dir, "benchmarks")
+
+        for folder in [
+            self.input_dir,
+            self.output_dir,
+            self.latest_dir,
+            self.history_dir,
+            self.packs_dir,
+            self.benchmarks_dir,
+            self.global_config_dir,
+        ]:
+            os.makedirs(folder, exist_ok=True)
 
         self.input_csv_path = self._detect_source_csv()
         self.project_meta_path = os.path.join(self.input_dir, "project.json")
@@ -82,6 +97,49 @@ class ProjectConfig:
         return default_meta
 
 
+def save_latest_and_history_csv(df, proj: ProjectConfig, timestamp: str, keep_last_n: int = MAX_HISTORY_FILES):
+    """Lưu file CSV thành phẩm có gắn timestamp vào latest/ (chỉ giữ 1 bản mới nhất) và history/ (giữ N bản)."""
+    pattern = f"{proj.project_name}_translated_*.csv"
+    for old_latest in glob.glob(os.path.join(proj.latest_dir, pattern)):
+        os.remove(old_latest)
+
+    filename = f"{proj.project_name}_translated_{timestamp}.csv"
+    latest_path = os.path.join(proj.latest_dir, filename)
+    df.to_csv(latest_path, index=False, encoding="utf-8-sig")
+
+    history_path = os.path.join(proj.history_dir, filename)
+    shutil.copy2(latest_path, history_path)
+
+    history_files = sorted(glob.glob(os.path.join(proj.history_dir, pattern)))
+    if len(history_files) > keep_last_n:
+        for old_file in history_files[:-keep_last_n]:
+            os.remove(old_file)
+
+    return latest_path, history_path
+
+
+def save_latest_and_benchmark_text(content: str, proj: ProjectConfig, prefix: str, ext: str, timestamp: str, keep_last_n: int = MAX_HISTORY_FILES):
+    """Lưu báo cáo/patch (HTML, JSON) có gắn timestamp vào latest/ (1 bản mới nhất) và benchmarks/ (giữ N bản)."""
+    pattern = f"{prefix}_{proj.project_name}_*.{ext}"
+    for old_latest in glob.glob(os.path.join(proj.latest_dir, pattern)):
+        os.remove(old_latest)
+
+    filename = f"{prefix}_{proj.project_name}_{timestamp}.{ext}"
+    latest_path = os.path.join(proj.latest_dir, filename)
+    with open(latest_path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+    bench_path = os.path.join(proj.benchmarks_dir, filename)
+    shutil.copy2(latest_path, bench_path)
+
+    bench_files = sorted(glob.glob(os.path.join(proj.benchmarks_dir, pattern)))
+    if len(bench_files) > keep_last_n:
+        for old_file in bench_files[:-keep_last_n]:
+            os.remove(old_file)
+
+    return latest_path, bench_path
+
+
 def list_available_projects(base_input_dir: str = None) -> list:
     """Quét toàn bộ thư mục dự án hợp lệ nằm trong data/input/."""
     root = base_input_dir or os.path.join(BASE_DIR, "data", "input")
@@ -117,7 +175,6 @@ def select_project_dir(default_name: str = None) -> str:
         selected = projects[int(choice) - 1]
         return os.path.join("data", "input", selected)
 
-    # Cho phép nhập trực tiếp tên thư mục
     if choice in projects:
         return os.path.join("data", "input", choice)
 

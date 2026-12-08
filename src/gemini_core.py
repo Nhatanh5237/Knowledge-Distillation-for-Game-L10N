@@ -65,30 +65,41 @@ class GeminiTranslatorCore:
         neighbor_context: List[str],
         project_meta: Optional[Dict] = None
     ) -> Dict[str, str]:
+        if not batch_items:
+            return {}
+
         meta = project_meta or {}
         src_lang = meta.get("source_lang", "English")
         tgt_lang = meta.get("target_lang", "Vietnamese")
         genre_tone = meta.get("genre_and_tone", "Game localization")
+        rules_block = rules_text.strip() if rules_text and rules_text.strip() else "Tuân thủ chuẩn xác ngữ nghĩa và văn phong tự nhiên."
 
         sys_prompt = (
-            f"Bạn là chuyên gia bản địa hóa (localization) game từ {src_lang} sang {tgt_lang}.\n"
-            f"BỐI CẢNH & THỂ LOẠI DỰ ÁN: {genre_tone}\n"
-            "NHIỆM VỤ: Dịch danh sách 'items' sang ngôn ngữ đích sao cho đồng nhất về thuật ngữ, "
-            "nhịp điệu câu và văn phong với các câu mẫu trong 'human_style_examples'.\n"
-            f"QUY TẮC DỰ ÁN:\n{rules_text}\n"
-            "- TUÂN THỦ TỪ ĐIỂN: Bắt buộc dùng đúng các cụm từ đã định nghĩa trong 'glossary'.\n"
-            "- NHẤT QUÁN XƯNG HÔ & SẮC THÁI: Giữ nguyên đại từ nhân xưng và giọng văn xuyên suốt ngữ cảnh đoạn thoại, không thêm từ nối giải thích dư thừa.\n"
-            "- BẢO TOÀN MÃ NGUỒN: Giữ nguyên tuyệt đối các token [T0], [T1]... đúng vị trí.\n"
-            "- Nếu câu nào trùng khớp hoàn toàn với mẫu trong 'human_style_examples', hãy dùng đúng bản dịch mẫu đó.\n"
-            "- Chỉ trả về DUY NHẤT một JSON object dạng {\"ID\": \"bản dịch\"}, không thêm văn bản ngoài JSON."
+            f"Bạn là hệ thống dịch máy thần kinh (NMT) kết hợp hiệu đính bản địa hóa chuyên nghiệp từ {src_lang} sang {tgt_lang}.\n"
+            f"BỐI CẢNH DỰ ÁN: {genre_tone}\n\n"
+            "QUY TRÌNH DỊCH 2 BƯỚC BẮT BUỘC:\n"
+            "1. NỀN TẢNG CHÍNH XÁC (NHƯ GOOGLE DỊCH): Dịch sát nghĩa, đúng ngữ pháp, giữ nguyên trật tự mệnh đề, "
+            "cách ngắt câu và dấu câu của văn bản gốc. Tuyệt đối KHÔNG tự ý viết lại câu theo hướng văn hoa, "
+            "không đảo ngữ hay thêm từ nối giải thích dư thừa khi bản gốc không có.\n"
+            "2. ĐỒNG BỘ VĂN PHONG & THUẬT NGỮ DỰ ÁN: Dựa trên nền bản dịch chuẩn ở Bước 1, điều chỉnh đại từ nhân xưng, "
+            "sắc thái từ vựng và cách dùng từ cho khớp nhất với 'human_style_examples', 'surrounding_lines' và quy tắc dự án bên dưới.\n\n"
+            f"QUY TẮC & HƯỚNG DẪN DỰ ÁN:\n{rules_block}\n\n"
+            "RÀNG BUỘC KỸ THUẬT:\n"
+            "- TỪ ĐIỂN (GLOSSARY): Bắt buộc áp dụng chính xác 100% các cặp thuật ngữ trong 'glossary'.\n"
+            "- KHỚP MẪU TUYỆT ĐỐI: Nếu câu trong 'items' trùng khớp với 'source' trong 'human_style_examples', dùng nguyên 'human_translation' đó.\n"
+            "- BẢO TOÀN MÃ NGUỒN: Giữ nguyên vẹn vị trí và ký tự của mọi token [T0], [T1]..., không thêm bớt hay dịch nội dung bên trong token.\n"
+            "- ĐỊNH DẠNG ĐẦU RA: Chỉ trả về DUY NHẤT một JSON object hợp lệ dạng {\"ID\": \"bản dịch\"}, không kèm markdown hay giải thích."
         )
 
-        payload = {
-            "glossary": matched_glossary,
-            "human_style_examples": style_examples,
-            "surrounding_lines": neighbor_context,
-            "items": batch_items
-        }
+        # Chỉ đóng gói các trường thực sự có dữ liệu để tối ưu token và giảm nhiễu
+        payload: Dict = {}
+        if matched_glossary:
+            payload["glossary"] = matched_glossary
+        if style_examples:
+            payload["human_style_examples"] = style_examples
+        if neighbor_context:
+            payload["surrounding_lines"] = neighbor_context
+        payload["items"] = batch_items
 
         def _req(m: str):
             res = self.client.models.generate_content(
@@ -96,7 +107,7 @@ class GeminiTranslatorCore:
                 contents=json.dumps(payload, ensure_ascii=False),
                 config=types.GenerateContentConfig(
                     system_instruction=sys_prompt,
-                    temperature=0.1,
+                    temperature=0.15,
                     response_mime_type="application/json"
                 )
             )
@@ -104,5 +115,5 @@ class GeminiTranslatorCore:
 
         raw = self._call_with_retry(_req)
         if isinstance(raw, list):
-            return {str(x["id"]): x["text"] for x in raw if "id" in x and "text" in x}
+            return {str(x["id"]): str(x["text"]) for x in raw if "id" in x and "text" in x}
         return {str(k): str(v) for k, v in raw.items()}
