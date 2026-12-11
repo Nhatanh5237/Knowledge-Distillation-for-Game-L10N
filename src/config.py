@@ -1,4 +1,5 @@
 import os
+import re
 import glob
 import json
 import shutil
@@ -11,9 +12,12 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 PRIMARY_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_MODEL = "gemini-3.6-flash"
 
-BATCH_SIZE = 30
+# Cấu hình chia lô động (Dynamic Token/Word Budgeting)
+MAX_WORDS_PER_BATCH = 450   # Ngưỡng tổng số từ thực tế tối đa trong 1 lô (~600-650 tokens đầu vào)
+MAX_LINES_PER_BATCH = 30    # Số dòng tối đa trong 1 lô (áp dụng khi gặp nhiều dòng UI ngắn)
+BATCH_SIZE = MAX_LINES_PER_BATCH  # Giữ tương thích ngược nếu module khác gọi tới
 SLEEP_BETWEEN_BATCHES = 2.0
-MAX_HISTORY_FILES = 5  # Số lượng bản lịch sử tối đa giữ lại trong history/ và benchmarks/
+MAX_HISTORY_FILES = 5       # Số lượng bản lịch sử tối đa giữ lại trong history/ và benchmarks/
 
 
 class ProjectConfig:
@@ -95,6 +99,40 @@ class ProjectConfig:
                 json.dump({"custom_regex": []}, f, ensure_ascii=False, indent=2)
 
         return default_meta
+
+
+def build_dynamic_batches(
+    df,
+    target_indices: list,
+    src_col: str,
+    max_words: int = MAX_WORDS_PER_BATCH,
+    max_lines: int = MAX_LINES_PER_BATCH
+) -> list:
+    """
+    Gom nhóm các dòng liên tiếp theo ngưỡng tổng số từ và số dòng tối đa.
+    - Giữ nguyên thứ tự gốc của file CSV để bảo toàn mạch hội thoại.
+    - Đảm bảo tối thiểu mỗi lô có ít nhất 1 dòng (an toàn cho các dòng Lore siêu dài).
+    """
+    batches = []
+    current_batch = []
+    current_words = 0
+
+    for idx in target_indices:
+        clean_text = re.sub(r'(<[^>]+>|\{[^}]+\}|\[[^\]]+\]|\\[nrt])', ' ', str(df.at[idx, src_col]))
+        word_count = max(1, len(clean_text.split()))
+
+        if current_batch and (current_words + word_count > max_words or len(current_batch) >= max_lines):
+            batches.append(current_batch)
+            current_batch = [idx]
+            current_words = word_count
+        else:
+            current_batch.append(idx)
+            current_words += word_count
+
+    if current_batch:
+        batches.append(current_batch)
+
+    return batches
 
 
 def save_latest_and_history_csv(df, proj: ProjectConfig, timestamp: str, keep_last_n: int = MAX_HISTORY_FILES):

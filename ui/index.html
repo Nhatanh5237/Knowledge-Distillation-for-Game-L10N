@@ -1,0 +1,1682 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Translator — Studio Sheet Editor</title>
+  <style>
+    :root {
+      --bg: #f8f9fa;
+      --panel: #ffffff;
+      --border: #c8ccd0;
+      --grid-line: #e1e4e8;
+      --header-bg: #f0f0f0;
+      --sel-border: #1a73e8;
+      --sel-fill: rgba(26, 115, 232, 0.12);
+      --row-active: #f4f8fe;
+      --text: #202124;
+      --tag-bg: #fef7e0;
+      --tag-fg: #b06000;
+      --diff-del: #fce8e6;
+      --diff-ins: #e6f4ea;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", Roboto, Arial, sans-serif;
+      font-size: 13px;
+      color: var(--text);
+      background: var(--bg);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    /* Toolbar */
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      background: var(--header-bg);
+      border-bottom: 1px solid var(--border);
+    }
+    .toolbar select, .toolbar input[type="text"] {
+      height: 26px;
+      padding: 0 7px;
+      border: 1px solid #c4c7c5;
+      border-radius: 3px;
+      background: #fff;
+      font-size: 12px;
+    }
+    .toolbar button {
+      height: 26px;
+      padding: 0 9px;
+      border: 1px solid #c4c7c5;
+      border-radius: 3px;
+      background: #fff;
+      cursor: pointer;
+      font-size: 12px;
+      color: #202124;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .toolbar button:hover { background: #e8eaed; }
+    .toolbar button:disabled { opacity: 0.45; cursor: default; }
+    .toolbar button.active {
+      background: #e8f0fe;
+      color: #1967d2;
+      border-color: #1a73e8;
+      font-weight: 600;
+    }
+    .toolbar button.primary {
+      background: #1a73e8;
+      color: #fff;
+      border-color: #1a73e8;
+      font-weight: 600;
+    }
+    .toolbar button.primary:hover { background: #1557b0; }
+    .toolbar button.run-btn {
+      background: #188038;
+      color: #fff;
+      border-color: #137333;
+      font-weight: 600;
+    }
+    .toolbar button.run-btn:hover { background: #137333; }
+    .toolbar button.stop-btn {
+      background: #d93025;
+      color: #fff;
+      border-color: #b31412;
+      font-weight: 600;
+    }
+    .sep { width: 1px; height: 18px; background: #c4c7c5; margin: 0 2px; }
+
+    /* Live Progress Banner (Main Translation) */
+    .job-banner {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      padding: 5px 12px;
+      background: #e8f0fe;
+      border-bottom: 1px solid #aecbfa;
+      font-size: 12px;
+      color: #174ea6;
+    }
+    .job-banner.open { display: flex; }
+    .progress-track {
+      width: 220px;
+      height: 8px;
+      background: #d2e3fc;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: #1a73e8;
+      transition: width 0.25s;
+    }
+
+    /* Formula Bar (fx) */
+    .formula-bar {
+      display: flex;
+      align-items: stretch;
+      background: #fff;
+      border-bottom: 1px solid var(--border);
+      min-height: 28px;
+      max-height: 96px;
+    }
+    .cell-ref {
+      width: 74px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 600;
+      font-size: 12px;
+      color: #444746;
+      border-right: 1px solid var(--border);
+      background: #f8f9fa;
+    }
+    .fx-badge {
+      width: 30px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-style: italic;
+      font-family: Georgia, serif;
+      color: #5f6368;
+      border-right: 1px solid var(--grid-line);
+    }
+    .formula-input {
+      flex: 1;
+      border: none;
+      outline: none;
+      padding: 4px 8px;
+      font-family: inherit;
+      font-size: 13px;
+      resize: none;
+      line-height: 1.35;
+      user-select: text;
+    }
+
+    /* Find & Replace bar */
+    .find-bar {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      background: #f1f3f4;
+      border-bottom: 1px solid var(--border);
+    }
+    .find-bar.open { display: flex; }
+    .find-bar input[type="text"] {
+      height: 24px;
+      padding: 0 6px;
+      border: 1px solid #c4c7c5;
+      border-radius: 3px;
+      width: 180px;
+      user-select: text;
+    }
+    .find-bar select, .find-bar button { height: 24px; padding: 0 8px; font-size: 12px; }
+
+    /* Virtual Sheet Viewport */
+    .viewport {
+      flex: 1;
+      overflow: auto;
+      background: #d8d8d8;
+      position: relative;
+    }
+    .sheet-header {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      background: var(--header-bg);
+      border-bottom: 1px solid #a0a0a0;
+      width: max-content;
+      min-width: 100%;
+    }
+    .th-cell {
+      flex-shrink: 0;
+      border-right: 1px solid var(--border);
+      padding: 5px 8px;
+      font-weight: 500;
+      font-size: 12.5px;
+      color: #202124;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .th-cell.corner {
+      width: 48px;
+      justify-content: center;
+      position: sticky;
+      left: 0;
+      z-index: 12;
+      background: var(--header-bg);
+    }
+    .th-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: center;
+      flex: 1;
+    }
+    .th-actions {
+      opacity: 0.35;
+      transition: opacity 0.15s;
+      display: flex;
+      gap: 2px;
+    }
+    .th-cell:hover .th-actions { opacity: 1; }
+    .th-actions span {
+      cursor: pointer;
+      color: #444;
+      font-size: 11px;
+      padding: 1px 4px;
+      border-radius: 2px;
+    }
+    .th-actions span:hover { background: #dadce0; color: #000; }
+    .col-resizer {
+      position: absolute;
+      right: 0;
+      top: 0;
+      bottom: 0;
+      width: 5px;
+      cursor: col-resize;
+    }
+    .col-resizer:hover { background: var(--sel-border); }
+
+    /* Virtual Canvas */
+    .v-spacer {
+      position: relative;
+      width: max-content;
+      min-width: 100%;
+      background: #ffffff;
+    }
+    .v-rows {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+    }
+    .s-row {
+      display: flex;
+      border-bottom: 1px solid var(--grid-line);
+      background: #fff;
+    }
+    .s-row.row-highlight { background: var(--row-active); }
+    .s-cell {
+      flex-shrink: 0;
+      border-right: 1px solid var(--grid-line);
+      padding: 4px 7px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.4;
+      position: relative;
+      cursor: cell;
+      overflow: hidden;
+    }
+    .s-cell.row-idx {
+      width: 48px;
+      position: sticky;
+      left: 0;
+      z-index: 4;
+      background: #e8e8e8;
+      color: #444;
+      text-align: center;
+      font-size: 12px;
+      border-right: 1px solid #b8b8b8;
+      cursor: pointer;
+    }
+    .s-row.row-highlight .s-cell.row-idx {
+      background: #d2e3fc;
+      color: #1967d2;
+      font-weight: 600;
+    }
+
+    /* Range & Active Cell Selection */
+    .s-cell.in-range { background: var(--sel-fill) !important; }
+    .s-cell.active-cell {
+      background: #fff !important;
+      box-shadow: inset 0 0 0 2px var(--sel-border);
+      z-index: 3;
+      overflow: visible;
+    }
+    .s-cell.range-top { border-top: 1px solid var(--sel-border); }
+    .s-cell.range-bottom { border-bottom: 1px solid var(--sel-border); }
+    .s-cell.range-left { border-left: 1px solid var(--sel-border); }
+    .s-cell.range-right { border-right: 1px solid var(--sel-border); }
+
+    .fill-handle {
+      position: absolute;
+      right: -4px;
+      bottom: -4px;
+      width: 8px;
+      height: 8px;
+      background: var(--sel-border);
+      border: 1px solid #fff;
+      cursor: crosshair;
+      z-index: 6;
+    }
+
+    .inline-editor {
+      position: absolute;
+      z-index: 20;
+      border: 2px solid var(--sel-border);
+      background: #fff;
+      padding: 4px 6px;
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1.4;
+      outline: none;
+      resize: both;
+      box-shadow: 0 3px 10px rgba(0,0,0,0.18);
+      user-select: text;
+    }
+
+    .tag-chip {
+      background: var(--tag-bg);
+      color: var(--tag-fg);
+      border: 1px solid #fdd663;
+      border-radius: 2px;
+      padding: 0 2px;
+      font-family: Consolas, monospace;
+      font-size: 11.5px;
+    }
+    .diff-del { background: var(--diff-del); text-decoration: line-through; }
+    .diff-ins { background: var(--diff-ins); font-weight: 600; }
+
+    /* Statusbar */
+    .statusbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 4px 10px;
+      background: var(--header-bg);
+      border-top: 1px solid var(--border);
+      font-size: 11.5px;
+      color: #444746;
+    }
+
+    /* Modals */
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.38);
+      z-index: 50;
+      align-items: center;
+      justify-content: center;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: #fff;
+      border: 1px solid #dadce0;
+      border-radius: 6px;
+      width: 780px;
+      max-width: 95vw;
+      max-height: 88vh;
+      display: flex;
+      flex-direction: column;
+      padding: 14px;
+      gap: 10px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.22);
+      user-select: text;
+      overflow: hidden;
+    }
+    .modal-scroll {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-right: 4px;
+    }
+    .modal textarea {
+      width: 100%;
+      height: 190px;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      padding: 6px;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    .kpi-card {
+      border: 1px solid #dadce0;
+      border-radius: 4px;
+      padding: 8px 10px;
+      background: #f8f9fa;
+    }
+    .kpi-card .val { font-size: 18px; font-weight: 700; color: #1a73e8; margin-top: 2px; }
+    .bench-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .bench-table th, .bench-table td {
+      border: 1px solid #dadce0;
+      padding: 5px 7px;
+      text-align: left;
+      vertical-align: top;
+    }
+    .bench-table th { background: #f1f3f4; }
+    .bench-table tr:hover { background: #f4f8fe; cursor: pointer; }
+  </style>
+</head>
+<body>
+
+  <!-- TOP TOOLBAR -->
+  <div class="toolbar">
+    <label><b>Dự án:</b></label>
+    <select id="projectSelect"></select>
+    <select id="fileSelect" style="max-width: 230px;"></select>
+
+    <button class="primary" id="btnSave" title="Lưu đè file hiện tại (Ctrl+S)">Lưu (Ctrl+S)</button>
+    <button id="btnSaveAs" title="Lưu thành bản mới trong latest/">Lưu bản mới</button>
+
+    <div class="sep"></div>
+
+    <!-- 3 PIPELINE NOTEBOOKS: TRAIN, MAIN, BENCHMARK -->
+    <button id="btnRunTrain" title="Đúc kết từ điển & quy tắc văn phong từ các dòng đã dịch (train.ipynb)">Train</button>
+    <button class="run-btn" id="btnRunMain" title="Chạy dịch máy hàng loạt các dòng trống (main.ipynb)">Dịch máy</button>
+    <button class="stop-btn" id="btnStopMain" style="display:none;" title="Tạm dừng dịch máy an toàn">Dừng</button>
+    <button id="btnRunBenchmark" title="Đánh giá tỷ lệ khớp giữa Best translation & Machine translation (benchmark.ipynb)">Benchmark</button>
+
+    <div class="sep"></div>
+
+    <button id="btnUndo" title="Hoàn tác (Ctrl+Z)" disabled>↶</button>
+    <button id="btnRedo" title="Làm lại (Ctrl+Y)" disabled>↷</button>
+
+    <div class="sep"></div>
+
+    <select id="statusFilter">
+      <option value="all">Tất cả dòng</option>
+      <option value="untranslated">Chưa dịch (Trống cả 2)</option>
+      <option value="pending_review">Chờ duyệt (Có Machine, chưa Best)</option>
+      <option value="approved">Đã duyệt (Có Best translation)</option>
+      <option value="has_tags">Có chứa thẻ Tag (&lt;&gt;, {}, \n)</option>
+      <option value="diff_only">Best translation ≠ Machine translation</option>
+    </select>
+    <input type="text" id="quickSearch" placeholder="Lọc nhanh..." style="width: 130px;" />
+
+    <button id="btnToggleDiff" title="Soi khác biệt từng từ">Diff</button>
+    <button id="btnFindReplace" title="Tìm & Thay thế (Ctrl+F)">Tìm/Thay</button>
+    <button id="btnAddCol">+ Cột</button>
+    <button id="btnConfigModal">Glossary/Rules</button>
+    <button id="btnShortcuts">?</button>
+  </div>
+
+  <!-- LIVE TRANSLATION PROGRESS BANNER (MAIN) -->
+  <div class="job-banner" id="jobBanner">
+    <b id="jobTitle">Đang chạy dịch máy:</b>
+    <div class="progress-track"><div class="progress-fill" id="jobProgressFill"></div></div>
+    <span id="jobMsg">Đang khởi tạo...</span>
+  </div>
+
+  <!-- FORMULA BAR -->
+  <div class="formula-bar">
+    <div class="cell-ref" id="cellRefBox">E1</div>
+    <div class="fx-badge">fx</div>
+    <textarea class="formula-input" id="formulaInput" rows="1" placeholder="Nội dung ô đang chọn..."></textarea>
+  </div>
+
+  <!-- FIND & REPLACE BAR -->
+  <div class="find-bar" id="findBar">
+    <span>Tìm:</span>
+    <input type="text" id="findInput" placeholder="Chuỗi hoặc Regex..." />
+    <span>Thay bằng:</span>
+    <input type="text" id="replaceInput" placeholder="Nội dung thay thế..." />
+    <select id="targetColSelect"></select>
+    <label><input type="checkbox" id="regexCheck" /> Regex</label>
+    <button id="btnFindNext">Tìm tiếp</button>
+    <button id="btnReplaceOne">Thay 1 ô</button>
+    <button id="btnReplaceAll">Thay tất cả</button>
+    <button id="btnCloseFind" style="margin-left:auto;">✕</button>
+  </div>
+
+  <!-- VIRTUAL SHEET VIEWPORT -->
+  <div class="viewport" id="viewport">
+    <div class="sheet-header" id="sheetHeader"></div>
+    <div class="v-spacer" id="vSpacer">
+      <div class="v-rows" id="vRows"></div>
+    </div>
+    <textarea class="inline-editor" id="inlineEditor" style="display:none;"></textarea>
+  </div>
+
+  <!-- STATUS BAR -->
+  <div class="statusbar">
+    <div id="statusLeft">Đang tải...</div>
+    <div id="statusRight">Gõ thẳng để nhập | Ctrl+Enter: Chép Machine → Best translation | Ctrl+C/V: Copy/Paste Excel | Ctrl+Z: Hoàn tác</div>
+  </div>
+
+  <!-- MODAL 1: TRAIN RESULT (Knowledge Distillation) -->
+  <div class="modal-backdrop" id="trainModal">
+    <div class="modal">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <b>Kết quả đúc kết tri thức (Train)</b>
+        <button onclick="closeModal('trainModal')">✕</button>
+      </div>
+      <div class="modal-scroll" id="trainResultBody"></div>
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button onclick="closeModal('trainModal')">Đóng</button>
+        <button class="primary" id="btnMergeSuggestedGlossary" style="display:none;">Thêm các thuật ngữ gợi ý vào glossary.json</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: BENCHMARK RESULT -->
+  <div class="modal-backdrop" id="benchmarkModal">
+    <div class="modal" style="width: 880px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <b>Báo cáo đối chiếu chất lượng (Benchmark: Best vs Machine)</b>
+        <button onclick="closeModal('benchmarkModal')">✕</button>
+      </div>
+      <div class="modal-scroll" id="benchmarkResultBody"></div>
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-size:11.5px; color:#555;">Mẹo: Bấm vào một dòng lệch trong bảng trên để nhảy thẳng tới dòng đó trên Sheet.</span>
+        <button onclick="closeModal('benchmarkModal')">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: GLOSSARY / RULES -->
+  <div class="modal-backdrop" id="configModal">
+    <div class="modal">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <b>Cấu hình dự án (glossary.json & rules.md)</b>
+        <button onclick="closeModal('configModal')">✕</button>
+      </div>
+      <label><b>glossary.json</b>:</label>
+      <textarea id="glossaryEditor"></textarea>
+      <label><b>rules.md</b>:</label>
+      <textarea id="rulesEditor" style="height: 150px;"></textarea>
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button onclick="closeModal('configModal')">Hủy</button>
+        <button class="primary" id="btnSaveConfig">Lưu Glossary & Rules</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 4: SHORTCUTS -->
+  <div class="modal-backdrop" id="shortcutsModal">
+    <div class="modal" style="width: 540px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <b>Phím tắt & Thao tác giống Google Sheets / Excel</b>
+        <button onclick="closeModal('shortcutsModal')">✕</button>
+      </div>
+      <ul style="padding-left: 18px; line-height: 1.8;">
+        <li><b>Gõ phím bất kỳ / F2 / Double-click:</b> Nhập trực tiếp vào ô đang chọn</li>
+        <li><b>Enter / Tab:</b> Xác nhận nhập và nhảy xuống dòng dưới / sang cột phải (giữ <b>Shift</b> để đi ngược)</li>
+        <li><b>Alt + Enter (khi đang sửa):</b> Xuống dòng ngay bên trong ô</li>
+        <li><b>Shift + Phím mũi tên (hoặc kéo chuột):</b> Bôi đen nhiều ô cùng lúc</li>
+        <li><b>Ctrl + C / Ctrl + V:</b> Copy & Paste nhiều ô (tương thích thẳng với Excel / Google Sheets)</li>
+        <li><b>Kéo ô vuông góc dưới bên phải ô chọn:</b> Tự động điền xuống các dòng dưới (Fill Handle)</li>
+        <li><b>Ctrl + Enter:</b> Duyệt nhanh (chép <i>Machine translation</i> sang <i>Best translation</i>) cho toàn bộ vùng đang chọn</li>
+        <li><b>Ctrl + Z / Ctrl + Y:</b> Hoàn tác / Làm lại (lưu tới 50 bước)</li>
+        <li><b>Ctrl + S:</b> Lưu file CSV xuống ổ cứng</li>
+      </ul>
+    </div>
+  </div>
+
+<script>
+  const ROW_EST_HEIGHT = 36;
+  const BUFFER_ROWS = 12;
+
+  const state = {
+    project: "",
+    fileRelPath: "",
+    columns: [],
+    colWidths: [],
+    columnsMap: {
+      id: "STT",
+      source: "Original Text",
+      initial: "Initial",
+      machine: "Machine translation",
+      better: "Better translation",
+      human: "Best translation"
+    },
+    rows: [],
+    filteredIndices: [],
+    sel: { r1: 0, c1: 4, r2: 0, c2: 4 },
+    isDragging: false,
+    isFillDragging: false,
+    fillTargetRow: -1,
+    isEditing: false,
+    editPos: null,
+    diffMode: false,
+    dirty: false,
+    undoStack: [],
+    redoStack: [],
+    lastSuggestedGlossary: {},
+    pollTimer: null,
+  };
+
+  const TAG_REGEX = /(<[^>]+>|\{\{[^}]+\}\}|\{[^}]+\}|\[[a-zA-Z0-9_]+\]|\\[nrt]|\\[vVcCnNiIgGpP]\[\d+\]|%[-+0 #]*\d*(?:\.\d+)?[sdifuxX%])/g;
+
+  function colToLetter(idx) {
+    let s = "", n = idx + 1;
+    while (n > 0) {
+      let rem = (n - 1) % 26;
+      s = String.fromCharCode(65 + rem) + s;
+      n = Math.floor((n - 1) / 26);
+    }
+    return s;
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function highlightTags(text) {
+    return escapeHtml(text).replace(
+      /(&lt;[^&]+&gt;|\{\{[^}]+\}\}|\{[^}]+\}|\[[a-zA-Z0-9_]+\]|\\[nrt]|\\[vVcCnNiIgGpP]\[\d+\]|%[-+0 #]*\d*(?:\.\d+)?[sdifuxX%])/g,
+      '<span class="tag-chip">$1</span>'
+    );
+  }
+
+  function renderWordDiff(baseText, compareText, mode) {
+    if (!baseText || !compareText || baseText === compareText) return highlightTags(baseText);
+    const setB = new Set(compareText.split(/(\s+)/));
+    return baseText.split(/(\s+)/).map(tok => {
+      if (/^\s+$/.test(tok)) return tok;
+      if (!setB.has(tok)) {
+        const cls = mode === "human" ? "diff-ins" : "diff-del";
+        return `<span class="${cls}">${highlightTags(tok)}</span>`;
+      }
+      return highlightTags(tok);
+    }).join("");
+  }
+
+  function hasTag(text) {
+    TAG_REGEX.lastIndex = 0;
+    return TAG_REGEX.test(String(text || ""));
+  }
+
+  function getNormRange() {
+    return {
+      minR: Math.min(state.sel.r1, state.sel.r2),
+      maxR: Math.max(state.sel.r1, state.sel.r2),
+      minC: Math.min(state.sel.c1, state.sel.c2),
+      maxC: Math.max(state.sel.c1, state.sel.c2),
+    };
+  }
+
+  // Undo / Redo History
+  function pushUndo(changes) {
+    if (!changes || changes.length === 0) return;
+    state.undoStack.push(changes);
+    if (state.undoStack.length > 50) state.undoStack.shift();
+    state.redoStack = [];
+    state.dirty = true;
+    updateUndoButtons();
+  }
+
+  function applyChanges(changes, useNewVal) {
+    changes.forEach(ch => {
+      state.rows[ch.realIdx][ch.col] = useNewVal ? ch.newVal : ch.oldVal;
+    });
+    state.dirty = true;
+    renderVisibleRows();
+    syncFormulaBar();
+    updateStatusBar();
+  }
+
+  function undo() {
+    if (state.undoStack.length === 0) return;
+    const changes = state.undoStack.pop();
+    state.redoStack.push(changes);
+    applyChanges(changes, false);
+    updateUndoButtons();
+  }
+
+  function redo() {
+    if (state.redoStack.length === 0) return;
+    const changes = state.redoStack.pop();
+    state.undoStack.push(changes);
+    applyChanges(changes, true);
+    updateUndoButtons();
+  }
+
+  function updateUndoButtons() {
+    document.getElementById("btnUndo").disabled = state.undoStack.length === 0;
+    document.getElementById("btnRedo").disabled = state.redoStack.length === 0;
+  }
+
+  // Load Data
+  async function init() {
+    const res = await fetch("/api/projects");
+    const data = await res.json();
+    const sel = document.getElementById("projectSelect");
+    sel.innerHTML = data.projects.map(p => `<option value="${p}">${p}</option>`).join("");
+    if (data.projects.length > 0) await loadProject(data.projects[0]);
+  }
+
+  async function loadProject(projectName, preferredRelPath = null) {
+    state.project = projectName;
+    const res = await fetch(`/api/project/${encodeURIComponent(projectName)}/files`);
+    const data = await res.json();
+    const fSel = document.getElementById("fileSelect");
+    fSel.innerHTML = data.files.map(f => `<option value="${f.rel_path}">${f.label}</option>`).join("");
+    if (preferredRelPath && data.files.some(f => f.rel_path === preferredRelPath)) {
+      fSel.value = preferredRelPath;
+      await loadCsv(preferredRelPath);
+    } else if (data.files.length > 0) {
+      await loadCsv(data.files[0].rel_path);
+    }
+  }
+
+  async function loadCsv(fileRelPath) {
+    const res = await fetch(`/api/load_csv?project=${encodeURIComponent(state.project)}&file_rel_path=${encodeURIComponent(fileRelPath)}`);
+    const data = await res.json();
+    state.fileRelPath = data.file_rel_path;
+    state.columns = data.columns;
+    state.columnsMap = data.columns_map;
+    state.rows = data.rows;
+    state.dirty = false;
+    state.undoStack = [];
+    state.redoStack = [];
+    updateUndoButtons();
+
+    const availWidth = Math.max(900, window.innerWidth - 65);
+    const baseW = Math.floor(availWidth / state.columns.length);
+    state.colWidths = state.columns.map(() => baseW);
+
+    const bestColIdx = Math.max(0, state.columns.indexOf(state.columnsMap.human));
+    state.sel = { r1: 0, c1: bestColIdx, r2: 0, c2: bestColIdx };
+
+    document.getElementById("glossaryEditor").value = JSON.stringify(data.glossary || {}, null, 2);
+    document.getElementById("rulesEditor").value = data.rules || "";
+
+    updateTargetColDropdown();
+    renderHeader();
+    applyFilters();
+  }
+
+  function updateTargetColDropdown() {
+    const sel = document.getElementById("targetColSelect");
+    sel.innerHTML = state.columns.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+    if (state.columns.includes(state.columnsMap.human)) sel.value = state.columnsMap.human;
+  }
+
+  function applyFilters() {
+    const filter = document.getElementById("statusFilter").value;
+    const kw = document.getElementById("quickSearch").value.trim().toLowerCase();
+    const srcCol = state.columnsMap.source;
+    const humCol = state.columnsMap.human;
+    const macCol = state.columnsMap.machine;
+
+    state.filteredIndices = [];
+    state.rows.forEach((row, idx) => {
+      const src = String(row[srcCol] ?? "").trim();
+      const hum = String(row[humCol] ?? "").trim();
+      const mac = String(row[macCol] ?? "").trim();
+
+      if (filter === "untranslated" && (hum !== "" || mac !== "")) return;
+      if (filter === "pending_review" && !(mac !== "" && hum === "")) return;
+      if (filter === "approved" && hum === "") return;
+      if (filter === "has_tags" && !(hasTag(src) || hasTag(hum) || hasTag(mac))) return;
+      if (filter === "diff_only" && !(hum !== "" && mac !== "" && hum !== mac)) return;
+
+      if (kw) {
+        const matchAny = state.columns.some(c => String(row[c] ?? "").toLowerCase().includes(kw));
+        if (!matchAny) return;
+      }
+      state.filteredIndices.push(idx);
+    });
+
+    const maxR = Math.max(0, state.filteredIndices.length - 1);
+    state.sel.r1 = Math.min(state.sel.r1, maxR);
+    state.sel.r2 = Math.min(state.sel.r2, maxR);
+
+    document.getElementById("vSpacer").style.height = `${state.filteredIndices.length * ROW_EST_HEIGHT}px`;
+    renderVisibleRows();
+    syncFormulaBar();
+    updateStatusBar();
+  }
+
+  // Render Header + Column Resizing
+  function renderHeader() {
+    const header = document.getElementById("sheetHeader");
+    let html = `<div class="th-cell corner"></div>`;
+    state.columns.forEach((col, cIdx) => {
+      const w = state.colWidths[cIdx];
+      const prefixIcon = col === state.columnsMap.source ? "✎ " : "";
+      html += `
+        <div class="th-cell" style="width:${w}px;" data-cidx="${cIdx}">
+          <span class="th-title">${prefixIcon}${escapeHtml(col)}</span>
+          <span class="th-actions">
+            <span title="Đổi tên cột" onclick="renameColumn(${cIdx})">✎</span>
+            <span title="Xóa cột" onclick="deleteColumn(${cIdx})">×</span>
+          </span>
+          <div class="col-resizer" data-cidx="${cIdx}"></div>
+        </div>`;
+    });
+    header.innerHTML = html;
+
+    header.querySelectorAll(".col-resizer").forEach(resizer => {
+      resizer.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+        const cIdx = Number(resizer.dataset.cidx);
+        const startX = e.clientX;
+        const startW = state.colWidths[cIdx];
+        const onMove = (ev) => {
+          state.colWidths[cIdx] = Math.max(80, startW + (ev.clientX - startX));
+          renderHeader();
+          renderVisibleRows();
+        };
+        const onUp = () => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
+    });
+  }
+
+  // Virtual Scrolling Renderer
+  function renderVisibleRows() {
+    const vp = document.getElementById("viewport");
+    const vRows = document.getElementById("vRows");
+    const total = state.filteredIndices.length;
+
+    if (total === 0) {
+      vRows.innerHTML = "";
+      return;
+    }
+
+    const scrollTop = vp.scrollTop;
+    const viewH = vp.clientHeight || 600;
+    const startPos = Math.max(0, Math.floor(scrollTop / ROW_EST_HEIGHT) - BUFFER_ROWS);
+    const endPos = Math.min(total - 1, Math.ceil((scrollTop + viewH) / ROW_EST_HEIGHT) + BUFFER_ROWS);
+
+    vRows.style.transform = `translateY(${startPos * ROW_EST_HEIGHT}px)`;
+
+    const { minR, maxR, minC, maxC } = getNormRange();
+    const humCol = state.columnsMap.human;
+    const macCol = state.columnsMap.machine;
+    const frag = document.createDocumentFragment();
+
+    for (let pos = startPos; pos <= endPos; pos++) {
+      const realIdx = state.filteredIndices[pos];
+      const row = state.rows[realIdx];
+      const tr = document.createElement("div");
+      tr.className = "s-row";
+      tr.style.minHeight = `${ROW_EST_HEIGHT}px`;
+      if (pos >= minR && pos <= maxR) tr.classList.add("row-highlight");
+
+      const idxCell = document.createElement("div");
+      idxCell.className = "s-cell row-idx";
+      idxCell.textContent = pos + 1;
+      idxCell.addEventListener("mousedown", () => {
+        if (state.isEditing) commitInlineEdit();
+        state.sel = { r1: pos, c1: 0, r2: pos, c2: state.columns.length - 1 };
+        renderVisibleRows();
+        syncFormulaBar();
+      });
+      tr.appendChild(idxCell);
+
+      state.columns.forEach((col, cIdx) => {
+        const cell = document.createElement("div");
+        cell.className = "s-cell";
+        cell.style.width = `${state.colWidths[cIdx]}px`;
+        cell.dataset.pos = pos;
+        cell.dataset.cidx = cIdx;
+
+        const isActive = (pos === state.sel.r1 && cIdx === state.sel.c1);
+        const inRange = (pos >= minR && pos <= maxR && cIdx >= minC && cIdx <= maxC);
+
+        if (isActive) cell.classList.add("active-cell");
+        if (inRange) {
+          cell.classList.add("in-range");
+          if (pos === minR) cell.classList.add("range-top");
+          if (pos === maxR) cell.classList.add("range-bottom");
+          if (cIdx === minC) cell.classList.add("range-left");
+          if (cIdx === maxC) cell.classList.add("range-right");
+        }
+
+        const val = String(row[col] ?? "");
+        if (state.diffMode && col === humCol && row[macCol]) {
+          cell.innerHTML = renderWordDiff(val, String(row[macCol]), "human");
+        } else if (state.diffMode && col === macCol && row[humCol]) {
+          cell.innerHTML = renderWordDiff(val, String(row[humCol]), "machine");
+        } else {
+          cell.innerHTML = highlightTags(val);
+        }
+
+        if (pos === maxR && cIdx === maxC) {
+          const fh = document.createElement("div");
+          fh.className = "fill-handle";
+          fh.title = "Kéo xuống để điền tự động";
+          fh.addEventListener("mousedown", (e) => {
+            e.stopPropagation();
+            state.isFillDragging = true;
+            state.fillTargetRow = maxR;
+          });
+          cell.appendChild(fh);
+        }
+
+        cell.addEventListener("mousedown", (e) => {
+          if (e.button !== 0) return;
+          if (state.isEditing) commitInlineEdit();
+          if (e.shiftKey) {
+            state.sel.r2 = pos;
+            state.sel.c2 = cIdx;
+          } else {
+            state.sel = { r1: pos, c1: cIdx, r2: pos, c2: cIdx };
+            state.isDragging = true;
+          }
+          renderVisibleRows();
+          syncFormulaBar();
+        });
+
+        cell.addEventListener("mouseenter", () => {
+          if (state.isDragging) {
+            state.sel.r2 = pos;
+            state.sel.c2 = cIdx;
+            renderVisibleRows();
+            syncFormulaBar();
+          } else if (state.isFillDragging && pos >= maxR) {
+            state.fillTargetRow = pos;
+            state.sel.r2 = pos;
+            renderVisibleRows();
+          }
+        });
+
+        cell.addEventListener("dblclick", () => {
+          openInlineEditor(pos, cIdx, false);
+        });
+
+        tr.appendChild(cell);
+      });
+
+      frag.appendChild(tr);
+    }
+
+    vRows.innerHTML = "";
+    vRows.appendChild(frag);
+  }
+
+  window.addEventListener("mouseup", () => {
+    if (state.isFillDragging) {
+      state.isFillDragging = false;
+      const { minR, maxR, minC, maxC } = getNormRange();
+      if (maxR > minR) {
+        const srcReal = state.filteredIndices[minR];
+        const changes = [];
+        for (let r = minR + 1; r <= maxR; r++) {
+          const targetReal = state.filteredIndices[r];
+          for (let c = minC; c <= maxC; c++) {
+            const col = state.columns[c];
+            const oldVal = String(state.rows[targetReal][col] ?? "");
+            const newVal = String(state.rows[srcReal][col] ?? "");
+            if (oldVal !== newVal) {
+              changes.push({ realIdx: targetReal, col, oldVal, newVal });
+              state.rows[targetReal][col] = newVal;
+            }
+          }
+        }
+        pushUndo(changes);
+      }
+      renderVisibleRows();
+      updateStatusBar();
+    }
+    state.isDragging = false;
+  });
+
+  document.getElementById("viewport").addEventListener("scroll", () => {
+    if (!state.isEditing) renderVisibleRows();
+  });
+
+  // Inline Editor
+  function openInlineEditor(pos, cIdx, replaceWithChar = false, initialChar = "") {
+    if (state.filteredIndices.length === 0) return;
+    ensureRowInView(pos);
+    renderVisibleRows();
+
+    const activeCell = document.querySelector(`.s-cell[data-pos="${pos}"][data-cidx="${cIdx}"]`);
+    if (!activeCell) return;
+
+    const vp = document.getElementById("viewport");
+    const vpRect = vp.getBoundingClientRect();
+    const cellRect = activeCell.getBoundingClientRect();
+
+    const editor = document.getElementById("inlineEditor");
+    const realIdx = state.filteredIndices[pos];
+    const col = state.columns[cIdx];
+    const curVal = String(state.rows[realIdx][col] ?? "");
+
+    state.isEditing = true;
+    state.editPos = { pos, cIdx, realIdx, col, oldVal: curVal };
+
+    editor.style.display = "block";
+    editor.style.left = `${cellRect.left - vpRect.left + vp.scrollLeft}px`;
+    editor.style.top = `${cellRect.top - vpRect.top + vp.scrollTop}px`;
+    editor.style.width = `${Math.max(cellRect.width, 220)}px`;
+    editor.style.minHeight = `${Math.max(cellRect.height, 44)}px`;
+
+    editor.value = replaceWithChar ? initialChar : curVal;
+    editor.focus();
+    if (!replaceWithChar) {
+      editor.setSelectionRange(editor.value.length, editor.value.length);
+    }
+  }
+
+  function commitInlineEdit(moveRowDelta = 0, moveColDelta = 0) {
+    if (!state.isEditing || !state.editPos) return;
+    const editor = document.getElementById("inlineEditor");
+    const newVal = editor.value;
+    const { pos, cIdx, realIdx, col, oldVal } = state.editPos;
+
+    editor.style.display = "none";
+    state.isEditing = false;
+    state.editPos = null;
+
+    if (newVal !== oldVal) {
+      state.rows[realIdx][col] = newVal;
+      pushUndo([{ realIdx, col, oldVal, newVal }]);
+    }
+
+    if (moveRowDelta !== 0 || moveColDelta !== 0) {
+      moveSelection(pos + moveRowDelta, cIdx + moveColDelta, false);
+    } else {
+      renderVisibleRows();
+      syncFormulaBar();
+      updateStatusBar();
+    }
+  }
+
+  function cancelInlineEdit() {
+    const editor = document.getElementById("inlineEditor");
+    editor.style.display = "none";
+    state.isEditing = false;
+    state.editPos = null;
+    renderVisibleRows();
+  }
+
+  const inlineEditorEl = document.getElementById("inlineEditor");
+  inlineEditorEl.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      cancelInlineEdit();
+    } else if (e.key === "Enter" && e.altKey) {
+      e.preventDefault();
+      const s = inlineEditorEl.selectionStart;
+      const end = inlineEditorEl.selectionEnd;
+      inlineEditorEl.value = inlineEditorEl.value.substring(0, s) + "\n" + inlineEditorEl.value.substring(end);
+      inlineEditorEl.selectionStart = inlineEditorEl.selectionEnd = s + 1;
+    } else if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      commitInlineEdit(1, 0);
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      commitInlineEdit(0, e.shiftKey ? -1 : 1);
+    }
+  });
+  inlineEditorEl.addEventListener("blur", () => {
+    if (state.isEditing) commitInlineEdit(0, 0);
+  });
+
+  // Formula Bar sync
+  const formulaInput = document.getElementById("formulaInput");
+  function syncFormulaBar() {
+    if (state.filteredIndices.length === 0) return;
+    const { r1, c1 } = state.sel;
+    document.getElementById("cellRefBox").textContent = `${colToLetter(c1)}${r1 + 1}`;
+    const realIdx = state.filteredIndices[r1];
+    formulaInput.value = String(state.rows[realIdx][state.columns[c1]] ?? "");
+  }
+
+  formulaInput.addEventListener("change", () => {
+    if (state.filteredIndices.length === 0) return;
+    const { r1, c1 } = state.sel;
+    const realIdx = state.filteredIndices[r1];
+    const col = state.columns[c1];
+    const oldVal = String(state.rows[realIdx][col] ?? "");
+    const newVal = formulaInput.value;
+    if (oldVal !== newVal) {
+      state.rows[realIdx][col] = newVal;
+      pushUndo([{ realIdx, col, oldVal, newVal }]);
+      renderVisibleRows();
+      updateStatusBar();
+    }
+  });
+
+  function ensureRowInView(pos) {
+    const vp = document.getElementById("viewport");
+    const targetTop = pos * ROW_EST_HEIGHT;
+    const targetBottom = targetTop + ROW_EST_HEIGHT;
+    if (targetTop < vp.scrollTop) {
+      vp.scrollTop = targetTop;
+    } else if (targetBottom > vp.scrollTop + vp.clientHeight - 36) {
+      vp.scrollTop = targetBottom - vp.clientHeight + 36;
+    }
+  }
+
+  function moveSelection(newRow, newCol, extendRange = false) {
+    if (state.filteredIndices.length === 0) return;
+    const clampedR = Math.max(0, Math.min(newRow, state.filteredIndices.length - 1));
+    const clampedC = Math.max(0, Math.min(newCol, state.columns.length - 1));
+
+    if (extendRange) {
+      state.sel.r2 = clampedR;
+      state.sel.c2 = clampedC;
+    } else {
+      state.sel = { r1: clampedR, c1: clampedC, r2: clampedR, c2: clampedC };
+    }
+    ensureRowInView(clampedR);
+    renderVisibleRows();
+    syncFormulaBar();
+    updateStatusBar();
+  }
+
+  function approveSelectedRange() {
+    if (state.filteredIndices.length === 0) return;
+    const humCol = state.columnsMap.human;
+    const macCol = state.columnsMap.machine;
+    if (!state.columns.includes(humCol) || !state.columns.includes(macCol)) return;
+
+    const { minR, maxR } = getNormRange();
+    const changes = [];
+    for (let r = minR; r <= maxR; r++) {
+      const realIdx = state.filteredIndices[r];
+      const macVal = String(state.rows[realIdx][macCol] ?? "");
+      const oldVal = String(state.rows[realIdx][humCol] ?? "");
+      if (macVal !== "" && macVal !== oldVal) {
+        changes.push({ realIdx, col: humCol, oldVal, newVal: macVal });
+        state.rows[realIdx][humCol] = macVal;
+      }
+    }
+    pushUndo(changes);
+    moveSelection(maxR + 1, state.columns.indexOf(humCol), false);
+  }
+
+  // Copy / Paste TSV
+  document.addEventListener("copy", (e) => {
+    const tag = document.activeElement.tagName;
+    if (state.isEditing || tag === "INPUT" || tag === "TEXTAREA") return;
+    if (state.filteredIndices.length === 0) return;
+
+    e.preventDefault();
+    const { minR, maxR, minC, maxC } = getNormRange();
+    const lines = [];
+    for (let r = minR; r <= maxR; r++) {
+      const realIdx = state.filteredIndices[r];
+      const rowVals = [];
+      for (let c = minC; c <= maxC; c++) {
+        let v = String(state.rows[realIdx][state.columns[c]] ?? "");
+        if (v.includes("\n") || v.includes("\t") || v.includes('"')) {
+          v = `"${v.replace(/"/g, '""')}"`;
+        }
+        rowVals.push(v);
+      }
+      lines.push(rowVals.join("\t"));
+    }
+    e.clipboardData.setData("text/plain", lines.join("\n"));
+    updateStatusBar(`Đã sao chép ${(maxR - minR + 1) * (maxC - minC + 1)} ô vào Clipboard`);
+  });
+
+  document.addEventListener("paste", (e) => {
+    const tag = document.activeElement.tagName;
+    if (state.isEditing || tag === "INPUT" || tag === "TEXTAREA") return;
+    if (state.filteredIndices.length === 0) return;
+
+    e.preventDefault();
+    const raw = e.clipboardData.getData("text/plain");
+    if (!raw) return;
+
+    const matrix = raw.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").map(line => line.split("\t"));
+    const startR = Math.min(state.sel.r1, state.sel.r2);
+    const startC = Math.min(state.sel.c1, state.sel.c2);
+    const changes = [];
+
+    matrix.forEach((rowArr, dr) => {
+      const targetPos = startR + dr;
+      if (targetPos >= state.filteredIndices.length) return;
+      const realIdx = state.filteredIndices[targetPos];
+      rowArr.forEach((val, dc) => {
+        const targetCol = startC + dc;
+        if (targetCol >= state.columns.length) return;
+        const colName = state.columns[targetCol];
+        const cleanVal = val.replace(/^"|"$/g, "").replace(/""/g, '"');
+        const oldVal = String(state.rows[realIdx][colName] ?? "");
+        if (oldVal !== cleanVal) {
+          changes.push({ realIdx, col: colName, oldVal, newVal: cleanVal });
+          state.rows[realIdx][colName] = cleanVal;
+        }
+      });
+    });
+
+    pushUndo(changes);
+    renderVisibleRows();
+    syncFormulaBar();
+    updateStatusBar(`Đã dán ${changes.length} ô`);
+  });
+
+  // Column Management
+  document.getElementById("btnAddCol").addEventListener("click", () => {
+    const name = prompt("Nhập tên cột mới:");
+    if (!name || !name.trim()) return;
+    const clean = name.trim();
+    if (state.columns.includes(clean)) return alert("Tên cột đã tồn tại!");
+    state.columns.push(clean);
+    state.colWidths.push(240);
+    state.rows.forEach(r => { r[clean] = ""; });
+    state.dirty = true;
+    updateTargetColDropdown();
+    renderHeader();
+    renderVisibleRows();
+  });
+
+  window.renameColumn = function(cIdx) {
+    const oldName = state.columns[cIdx];
+    const newName = prompt(`Đổi tên cột "${oldName}" thành:`, oldName);
+    if (!newName || !newName.trim() || newName.trim() === oldName) return;
+    const clean = newName.trim();
+    if (state.columns.includes(clean)) return alert("Tên cột đã tồn tại!");
+    state.columns[cIdx] = clean;
+    state.rows.forEach(r => { r[clean] = r[oldName]; delete r[oldName]; });
+    for (const k of Object.keys(state.columnsMap)) {
+      if (state.columnsMap[k] === oldName) state.columnsMap[k] = clean;
+    }
+    state.dirty = true;
+    updateTargetColDropdown();
+    renderHeader();
+    renderVisibleRows();
+  };
+
+  window.deleteColumn = function(cIdx) {
+    const colName = state.columns[cIdx];
+    if (!confirm(`Xóa cột "${colName}" khỏi bảng?`)) return;
+    state.columns.splice(cIdx, 1);
+    state.colWidths.splice(cIdx, 1);
+    state.rows.forEach(r => delete r[colName]);
+    state.sel.c1 = Math.min(state.sel.c1, state.columns.length - 1);
+    state.sel.c2 = state.sel.c1;
+    state.dirty = true;
+    updateTargetColDropdown();
+    renderHeader();
+    renderVisibleRows();
+  };
+
+  // Save CSV
+  async function saveCsv(saveAsNew = false) {
+    if (state.isEditing) commitInlineEdit();
+    const res = await fetch("/api/save_csv", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        project: state.project,
+        file_rel_path: state.fileRelPath,
+        columns: state.columns,
+        rows: state.rows,
+        save_as_new_version: saveAsNew,
+      }),
+    });
+    const data = await res.json();
+    if (data.status === "ok") {
+      state.dirty = false;
+      updateStatusBar(`✅ Đã lưu tại: ${data.saved_path}`);
+      if (saveAsNew) await loadProject(state.project, data.saved_path);
+    }
+  }
+
+  function updateStatusBar(customMsg = "") {
+    const humCol = state.columnsMap.human;
+    const total = state.rows.length;
+    const done = state.rows.filter(r => String(r[humCol] ?? "").trim() !== "").length;
+    const pct = total ? ((done / total) * 100).toFixed(1) : 0;
+    const { minR, maxR, minC, maxC } = getNormRange();
+    const selCount = (maxR - minR + 1) * (maxC - minC + 1);
+    const selInfo = selCount > 1 ? ` | Đang chọn: ${selCount} ô` : "";
+    const dirtyTag = state.dirty ? " [Chưa lưu *]" : "";
+    document.getElementById("statusLeft").textContent =
+      customMsg || `File: ${state.fileRelPath}${dirtyTag} | Hiển thị: ${state.filteredIndices.length}/${total} | Đã duyệt: ${done}/${total} (${pct}%)${selInfo}`;
+  }
+
+  // =========================================================================
+  // PIPELINE 1: TRAIN (train.ipynb)
+  // =========================================================================
+  document.getElementById("btnRunTrain").addEventListener("click", async () => {
+    if (state.dirty) await saveCsv(false);
+    const btn = document.getElementById("btnRunTrain");
+    btn.disabled = true;
+    btn.textContent = "Đang Train...";
+    updateStatusBar("⏳ Đang phân tích các câu dịch tay và đóng gói bộ tri thức (knowledge_pack)...");
+
+    try {
+      const res = await fetch("/api/run_train", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project: state.project, file_rel_path: state.fileRelPath, use_ai_style: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Lỗi khi chạy Train");
+
+      state.lastSuggestedGlossary = data.suggested_glossary || {};
+      const sugEntries = Object.entries(state.lastSuggestedGlossary);
+      const mergeBtn = document.getElementById("btnMergeSuggestedGlossary");
+      mergeBtn.style.display = sugEntries.length > 0 ? "inline-flex" : "none";
+
+      let sugHtml = sugEntries.length === 0
+        ? "<i>Không có thuật ngữ mới nào ngoài từ điển thủ công hiện tại.</i>"
+        : `<table class="bench-table"><thead><tr><th>Thuật ngữ gốc</th><th>Đề xuất tiếng Việt</th></tr></thead><tbody>` +
+          sugEntries.map(([k, v]) => `<tr><td><b>${escapeHtml(k)}</b></td><td>${escapeHtml(v)}</td></tr>`).join("") +
+          `</tbody></table>`;
+
+      document.getElementById("trainResultBody").innerHTML = `
+        <div>✅ <b>Đã đóng gói tri thức tại:</b> <code>${escapeHtml(data.pack_dir)}</code></div>
+        <div>📚 <b>Số cặp câu mẫu đã học:</b> ${data.sample_count} câu | <b>Glossary thủ công:</b> ${data.manual_glossary_count} từ</div>
+        <div><b>Thuật ngữ gợi ý (glossary_suggested.json — chỉ tham khảo):</b></div>
+        ${sugHtml}
+        <div><b>Bản xem trước rules.md sinh tự động:</b></div>
+        <textarea readonly style="height:170px;">${escapeHtml(data.rules_preview)}</textarea>
+      `;
+      document.getElementById("trainModal").classList.add("open");
+      updateStatusBar(`✅ Train hoàn tất: ${data.sample_count} mẫu -> ${data.pack_dir}`);
+    } catch (err) {
+      alert(err.message);
+      updateStatusBar("❌ " + err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Train";
+    }
+  });
+
+  document.getElementById("btnMergeSuggestedGlossary").addEventListener("click", async () => {
+    let cur = {};
+    try { cur = JSON.parse(document.getElementById("glossaryEditor").value || "{}"); } catch {}
+    const merged = { ...cur, ...state.lastSuggestedGlossary };
+    document.getElementById("glossaryEditor").value = JSON.stringify(merged, null, 2);
+    await fetch("/api/save_config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        project: state.project,
+        glossary: merged,
+        rules: document.getElementById("rulesEditor").value,
+      }),
+    });
+    closeModal("trainModal");
+    updateStatusBar(`✅ Đã gộp ${Object.keys(state.lastSuggestedGlossary).length} thuật ngữ vào glossary.json`);
+  });
+
+  // =========================================================================
+  // PIPELINE 2: MAIN TRANSLATION (main.ipynb)
+  // =========================================================================
+  document.getElementById("btnRunMain").addEventListener("click", async () => {
+    if (state.dirty) await saveCsv(false);
+    const res = await fetch("/api/translate/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: state.project, file_rel_path: state.fileRelPath }),
+    });
+    const data = await res.json();
+    if (data.status === "started" || data.status === "already_running") {
+      startPollingJob();
+    }
+  });
+
+  document.getElementById("btnStopMain").addEventListener("click", async () => {
+    await fetch("/api/translate/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: state.project }),
+    });
+    document.getElementById("jobMsg").textContent = "Đang chờ hoàn tất lô hiện tại để dừng an toàn...";
+  });
+
+  function startPollingJob() {
+    const banner = document.getElementById("jobBanner");
+    const runBtn = document.getElementById("btnRunMain");
+    const stopBtn = document.getElementById("btnStopMain");
+    banner.classList.add("open");
+    runBtn.disabled = true;
+    stopBtn.style.display = "inline-flex";
+
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(async () => {
+      const res = await fetch(`/api/translate/status?project=${encodeURIComponent(state.project)}`);
+      const job = await res.json();
+
+      const pct = job.total_lines > 0 ? Math.min(100, Math.round((job.completed_lines / job.total_lines) * 100)) : 0;
+      document.getElementById("jobProgressFill").style.width = `${pct}%`;
+      document.getElementById("jobMsg").textContent = `${job.message || ""} (${pct}%)`;
+
+      if (job.status === "done" || job.status === "stopped" || job.status === "error") {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        runBtn.disabled = false;
+        stopBtn.style.display = "none";
+        updateStatusBar(job.message || "");
+
+        if (job.output_rel_path) {
+          await loadProject(state.project, job.output_rel_path);
+        } else {
+          await loadProject(state.project, state.fileRelPath);
+        }
+      }
+    }, 1500);
+  }
+
+  // =========================================================================
+  // PIPELINE 3: BENCHMARK (benchmark.ipynb)
+  // =========================================================================
+  document.getElementById("btnRunBenchmark").addEventListener("click", async () => {
+    if (state.dirty) await saveCsv(false);
+    const btn = document.getElementById("btnRunBenchmark");
+    btn.disabled = true;
+    btn.textContent = "Đang chấm điểm...";
+
+    try {
+      const res = await fetch("/api/run_benchmark", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project: state.project, file_rel_path: state.fileRelPath }),
+      });
+      const data = await res.json();
+      if (data.status === "empty") {
+        alert(data.message);
+        return;
+      }
+
+      const rowsHtml = (data.worst_cases || []).map(r => `
+        <tr onclick="jumpToRealRow(${r.row_index})" title="Bấm để nhảy tới dòng này trên bảng">
+          <td>${escapeHtml(r.id)}</td>
+          <td>${escapeHtml(r.category)}</td>
+          <td><b>${r.similarity}%</b></td>
+          <td>${highlightTags(r.source)}</td>
+          <td>${highlightTags(r.human)}</td>
+          <td>${highlightTags(r.machine)}</td>
+        </tr>
+      `).join("");
+
+      document.getElementById("benchmarkResultBody").innerHTML = `
+        <div class="kpi-grid">
+          <div class="kpi-card"><div>Dòng đối chiếu</div><div class="val">${data.paired_count}/${data.total_rows}</div></div>
+          <div class="kpi-card"><div>Khớp 100% (Exact)</div><div class="val">${data.exact_rate}%</div></div>
+          <div class="kpi-card"><div>Tương đồng TB</div><div class="val">${data.avg_sim}%</div></div>
+          <div class="kpi-card"><div>Lore / UI Sim</div><div class="val">${data.lore_stats.avg_sim}% / ${data.ui_stats.avg_sim}%</div></div>
+        </div>
+        <div style="font-size:12px; color:#444;">
+          • <b>Nhóm UI (&lt;5 từ):</b> ${data.ui_stats.count} dòng — Exact: <b>${data.ui_stats.exact_rate}%</b> | Sim: <b>${data.ui_stats.avg_sim}%</b><br/>
+          • <b>Nhóm Hội thoại/Lore (&ge;5 từ):</b> ${data.lore_stats.count} dòng — Exact: <b>${data.lore_stats.exact_rate}%</b> | Sim: <b>${data.lore_stats.avg_sim}%</b><br/>
+          • <b>Báo cáo lưu tại:</b> <code>${escapeHtml(data.saved_report)}</code>
+        </div>
+        <div><b>Top 25 câu có độ tương đồng thấp nhất (bấm vào dòng để sửa ngay):</b></div>
+        <table class="bench-table">
+          <thead>
+            <tr>
+              <th style="width:45px;">ID</th>
+              <th style="width:55px;">Loại</th>
+              <th style="width:65px;">Khớp</th>
+              <th>Original Text</th>
+              <th>Best translation</th>
+              <th>Machine translation</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      `;
+      document.getElementById("benchmarkModal").classList.add("open");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Benchmark";
+    }
+  });
+
+  window.jumpToRealRow = function(realIdx) {
+    closeModal("benchmarkModal");
+    document.getElementById("statusFilter").value = "all";
+    document.getElementById("quickSearch").value = "";
+    applyFilters();
+    const pos = state.filteredIndices.indexOf(realIdx);
+    if (pos >= 0) {
+      const bestCol = Math.max(0, state.columns.indexOf(state.columnsMap.human));
+      moveSelection(pos, bestCol, false);
+    }
+  };
+
+  // Find & Replace
+  function getRegex() {
+    const q = document.getElementById("findInput").value;
+    if (!q) return null;
+    const isRx = document.getElementById("regexCheck").checked;
+    return new RegExp(isRx ? q : q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+  }
+
+  document.getElementById("btnFindNext").addEventListener("click", () => {
+    const rx = getRegex();
+    if (!rx || state.filteredIndices.length === 0) return;
+    const col = document.getElementById("targetColSelect").value;
+    const cIdx = state.columns.indexOf(col);
+    const n = state.filteredIndices.length;
+    for (let step = 1; step <= n; step++) {
+      const pos = (state.sel.r1 + step) % n;
+      rx.lastIndex = 0;
+      if (rx.test(String(state.rows[state.filteredIndices[pos]][col] ?? ""))) {
+        moveSelection(pos, cIdx, false);
+        return;
+      }
+    }
+    alert("Không tìm thấy kết quả phù hợp.");
+  });
+
+  document.getElementById("btnReplaceOne").addEventListener("click", () => {
+    const rx = getRegex();
+    if (!rx || state.filteredIndices.length === 0) return;
+    const rep = document.getElementById("replaceInput").value;
+    const realIdx = state.filteredIndices[state.sel.r1];
+    const col = state.columns[state.sel.c1];
+    const oldVal = String(state.rows[realIdx][col] ?? "");
+    const newVal = oldVal.replace(rx, rep);
+    if (newVal !== oldVal) {
+      state.rows[realIdx][col] = newVal;
+      pushUndo([{ realIdx, col, oldVal, newVal }]);
+      renderVisibleRows();
+      syncFormulaBar();
+    }
+  });
+
+  document.getElementById("btnReplaceAll").addEventListener("click", () => {
+    const rx = getRegex();
+    if (!rx) return;
+    const rep = document.getElementById("replaceInput").value;
+    const col = document.getElementById("targetColSelect").value;
+    const changes = [];
+    state.filteredIndices.forEach(realIdx => {
+      const oldVal = String(state.rows[realIdx][col] ?? "");
+      const newVal = oldVal.replace(rx, rep);
+      if (newVal !== oldVal) {
+        state.rows[realIdx][col] = newVal;
+        changes.push({ realIdx, col, oldVal, newVal });
+      }
+    });
+    if (changes.length > 0) {
+      pushUndo(changes);
+      renderVisibleRows();
+      syncFormulaBar();
+      updateStatusBar(`Đã thay thế tại ${changes.length} dòng.`);
+    }
+  });
+
+  // UI Bindings
+  document.getElementById("projectSelect").addEventListener("change", e => loadProject(e.target.value));
+  document.getElementById("fileSelect").addEventListener("change", e => loadCsv(e.target.value));
+  document.getElementById("statusFilter").addEventListener("change", applyFilters);
+  document.getElementById("quickSearch").addEventListener("input", applyFilters);
+  document.getElementById("btnSave").addEventListener("click", () => saveCsv(false));
+  document.getElementById("btnSaveAs").addEventListener("click", () => saveCsv(true));
+  document.getElementById("btnUndo").addEventListener("click", undo);
+  document.getElementById("btnRedo").addEventListener("click", redo);
+
+  document.getElementById("btnToggleDiff").addEventListener("click", (e) => {
+    state.diffMode = !state.diffMode;
+    e.target.classList.toggle("active", state.diffMode);
+    renderVisibleRows();
+  });
+
+  document.getElementById("btnFindReplace").addEventListener("click", () => {
+    const bar = document.getElementById("findBar");
+    bar.classList.toggle("open");
+    if (bar.classList.contains("open")) document.getElementById("findInput").focus();
+  });
+  document.getElementById("btnCloseFind").addEventListener("click", () => {
+    document.getElementById("findBar").classList.remove("open");
+  });
+
+  document.getElementById("btnConfigModal").addEventListener("click", () => document.getElementById("configModal").classList.add("open"));
+  document.getElementById("btnShortcuts").addEventListener("click", () => document.getElementById("shortcutsModal").classList.add("open"));
+  window.closeModal = (id) => document.getElementById(id).classList.remove("open");
+
+  document.getElementById("btnSaveConfig").addEventListener("click", async () => {
+    let parsedGlossary;
+    try {
+      parsedGlossary = JSON.parse(document.getElementById("glossaryEditor").value);
+    } catch (err) {
+      return alert("Lỗi cú pháp JSON trong glossary.json: " + err.message);
+    }
+    const rules = document.getElementById("rulesEditor").value;
+    await fetch("/api/save_config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: state.project, glossary: parsedGlossary, rules }),
+    });
+    closeModal("configModal");
+    updateStatusBar("✅ Đã cập nhật glossary.json và rules.md");
+  });
+
+  // Global Keyboard Navigation & Type-to-Edit
+  document.addEventListener("keydown", (e) => {
+    const tag = document.activeElement.tagName;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      saveCsv(false);
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "f" || e.key.toLowerCase() === "h")) {
+      e.preventDefault();
+      document.getElementById("findBar").classList.add("open");
+      document.getElementById("findInput").focus();
+      return;
+    }
+
+    if (state.isEditing || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); undo(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); return; }
+
+    const curR = e.shiftKey ? state.sel.r2 : state.sel.r1;
+    const curC = e.shiftKey ? state.sel.c2 : state.sel.c1;
+
+    if (e.key === "ArrowDown") { e.preventDefault(); moveSelection(curR + 1, curC, e.shiftKey); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); moveSelection(curR - 1, curC, e.shiftKey); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); moveSelection(curR, curC + 1, e.shiftKey); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); moveSelection(curR, curC - 1, e.shiftKey); }
+    else if (e.key === "Tab") { e.preventDefault(); moveSelection(state.sel.r1, state.sel.c1 + (e.shiftKey ? -1 : 1), false); }
+    else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); approveSelectedRange(); }
+    else if (e.key === "Enter" || e.key === "F2") { e.preventDefault(); openInlineEditor(state.sel.r1, state.sel.c1, false); }
+    else if (e.key === "Delete" || e.key === "Backspace") {
+      e.preventDefault();
+      const { minR, maxR, minC, maxC } = getNormRange();
+      const changes = [];
+      for (let r = minR; r <= maxR; r++) {
+        const realIdx = state.filteredIndices[r];
+        for (let c = minC; c <= maxC; c++) {
+          const col = state.columns[c];
+          const oldVal = String(state.rows[realIdx][col] ?? "");
+          if (oldVal !== "") {
+            changes.push({ realIdx, col, oldVal, newVal: "" });
+            state.rows[realIdx][col] = "";
+          }
+        }
+      }
+      pushUndo(changes);
+      renderVisibleRows();
+      syncFormulaBar();
+      updateStatusBar();
+    } else if (e.key === "?") {
+      document.getElementById("shortcutsModal").classList.add("open");
+    } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) {
+      e.preventDefault();
+      openInlineEditor(state.sel.r1, state.sel.c1, true, e.key);
+    }
+  });
+
+  window.addEventListener("beforeunload", (e) => {
+    if (state.dirty) { e.preventDefault(); e.returnValue = ""; }
+  });
+
+  init();
+</script>
+</body>
+</html>
