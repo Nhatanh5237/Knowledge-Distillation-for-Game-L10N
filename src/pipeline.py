@@ -1,0 +1,641 @@
+import glob
+import json
+import os
+import queue
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
+
+import pandas as pd
+from rapidfuzz import fuzz
+
+from src.config import (
+    BASE_DIR,
+    CHECKPOINT_EVERY_SECONDS,
+    MAX_LINES_PER_BATCH,
+    MAX_WORDS_PER_BATCH,
+    MAX_WORKERS,
+    SEGMENT_MAX_BATCHES,
+    ProjectConfig,
+    build_dynamic_batches,
+    resolve_safe_path,
+    save_latest_and_benchmark_text,
+    save_latest_and_history_csv,
+)
+from src.gemini_core import GeminiTranslatorCore, is_auth_error
+from src.knowledge_distiller import KnowledgeDistiller
+from src.memory_learner import MultiGameMemoryLearner
+from src.postprocessor import TextPostprocessor
+from src.preprocessor import UniversalTextPreprocessor
+
+
+def resolve_latest_pack_dir(proj: ProjectConfig) -> Optional[str]:
+    """Tìm gói tri thức mới nhất trong knowledge_packs/ (hỗ trợ cả output_dir cũ)."""
+    pack_dirs = sorted(glob.glob(os.path.join(proj.packs_dir, "knowledge_pack_*")))
+    if not pack_dirs:
+        pack_dirs = sorted(glob.glob(os.path.join(proj.output_dir, "knowledge_pack_*")))
+    return pack_dirs[-1] if pack_dirs else None
+
+
+def normalize_dataframe_columns(df: pd.DataFrame, proj: ProjectConfig) -> pd.DataFrame:
+    """
+    Đồng bộ hai chiều giữa cột cấu hình dự án (TIẾNG ANH / TIẾNG VIỆT / DỊCH MÁY)
+    và cột chuẩn Translator++ (Original Text / Best translation / Machine translation).
+    """
+    src_col = proj.columns["source"]
+    hum_col = proj.columns["human"]
+    mac_col = proj.columns["machine"]
+
+    df = df.fillna("")
+    pairs = [
+        ("Original Text", src_col),
+        ("Best translation", hum_col),
+        ("Machine translation", mac_col),
+    ]
+    for tpp_col, proj_col in pairs:
+        if tpp_col in df.columns:
+            df[proj_col] = df[tpp_col]
+        elif proj_col not in df.columns:
+            df[proj_col] = ""
+        df[proj_col] = df[proj_col].astype(str)
+
+    return df
+
+
+def _resolve_csv_path(proj: ProjectConfig, file_rel_path: Optional[str]) -> str:
+    if not file_rel_path:
+        return proj.input_csv_path
+    abs_path = resolve_safe_path(file_rel_path, BASE_DIR)
+    if not os.path.exists(abs_path):
+        raise FileNotFoundError(f"Không tìm thấy file CSV: {file_rel_path}")
+    return abs_path
+
+
+def run_train_pipeline(
+    proj: ProjectConfig,
+    file_rel_path: Optional[str] = None,
+    use_ai_style: bool = True,
+) -> Dict[str, Any]:
+    """Chạy quy trình đúc kết tri thức từ các dòng đã dịch tay và xuất knowledge_pack."""
+    src_col = proj.columns["source"]
+    target_col = proj.columns["human"]
+    machine_col = proj.columns["machine"]
+
+    target_csv = _resolve_csv_path(proj, file_rel_path)
+    df_done = pd.read_csv(target_csv, encoding="utf-8-sig")
+    df_done = normalize_dataframe_columns(df_done, proj)
+
+    preprocessor = UniversalTextPreprocessor(proj.tags_path)
+    learner = MultiGameMemoryLearner(proj.global_config_dir, proj.input_dir)
+    postprocessor = TextPostprocessor()
+    distiller = KnowledgeDistiller(use_ai_style=use_ai_style, preprocessor=preprocessor)
+
+    completed_memory = learner.build_memory_bank(df_done, src_col, target_col)
+    if not completed_memory:
+        raise ValueError("Chưa có cặp câu dịch tay nào ở cột Best translation (TIẾNG VIỆT) để huấn luyện!")
+
+    metrics = postprocessor.evaluate_alignment(
+        df_done,
+        human_col=target_col,
+        machine_col=machine_col,
+        preprocessor=preprocessor,
+    )
+    knowledge_pack = distiller.distill_learned_knowledge(
+        project_name=proj.project_name,
+        memory_bank=completed_memory,
+        existing_glossary=learner.glossary,
+        alignment_metrics=metrics,
+        use_ai_style=use_ai_style,
+    )
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    export_dir = os.path.join(proj.packs_dir, f"knowledge_pack_{ts}")
+    os.makedirs(export_dir, exist_ok=True)
+
+    full_json_path = os.path.join(export_dir, f"{proj.project_name}_knowledge_full.json")
+    with open(full_json_path, "w", encoding="utf-8") as f:
+        json.dump(knowledge_pack, f, ensure_ascii=False, indent=2)
+
+    suggested = knowledge_pack.get("suggested_glossary_for_review", {})
+    with open(os.path.join(export_dir, "glossary_suggested.json"), "w", encoding="utf-8") as f:
+        json.dump(suggested, f, ensure_ascii=False, indent=2)
+
+    rules_md = distiller.render_markdown_rules(proj.project_name, knowledge_pack)
+    with open(os.path.join(export_dir, "rules.md"), "w", encoding="utf-8") as f:
+        f.write(rules_md)
+
+    return {
+        "status": "ok",
+        "pack_dir": os.path.relpath(export_dir, BASE_DIR),
+        "pack_abs_dir": export_dir,
+        "source_csv": os.path.basename(target_csv),
+        "sample_count": len(completed_memory),
+        "manual_glossary_count": len(knowledge_pack.get("manual_glossary", {})),
+        "suggested_glossary": suggested,
+        "rules_preview": rules_md,
+        "knowledge_pack": knowledge_pack,
+    }
+
+
+def run_translate_pipeline(
+    proj: ProjectConfig,
+    file_rel_path: Optional[str] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    stop_check: Optional[Callable[[], bool]] = None,
+    max_workers: Optional[int] = None,
+    reuse_exact_matches: bool = True,
+    dedupe_identical_lines: bool = True,
+) -> Dict[str, Any]:
+    """
+    Chạy quy trình dịch máy theo lô động, song song theo phân đoạn, có checkpoint và khôi phục tag đồng nhất.
+
+    - Các lô liên tiếp được gom thành phân đoạn; mỗi phân đoạn dịch tuần tự trong 1 luồng (dòng đầu lô sau vẫn
+      thấy bản dịch của lô trước), các phân đoạn chạy song song.
+    - reuse_exact_matches: dòng có nguồn trùng khớp tuyệt đối với cặp đã dịch tay trong kho tri thức được điền
+      thẳng, không gọi API.
+    - dedupe_identical_lines: các dòng nguồn giống hệt nhau chỉ dịch 1 lần rồi chép sang các dòng còn lại.
+    """
+    src_col = proj.columns["source"]
+    human_col = proj.columns["human"]
+    machine_col = proj.columns["machine"]
+
+    latest_pack_dir = resolve_latest_pack_dir(proj)
+    knowledge_source_dir = latest_pack_dir or proj.input_dir
+
+    preprocessor = UniversalTextPreprocessor(proj.tags_path)
+    # Luôn nạp game_config_dir (glossary.json & rules.md thủ công) sau knowledge_pack để không bị mất cấu hình tay
+    learner = MultiGameMemoryLearner(
+        global_config_dir=proj.global_config_dir,
+        game_config_dir=proj.input_dir,
+        pack_config_dir=latest_pack_dir,
+    )
+    postprocessor = TextPostprocessor()
+
+    os.makedirs(proj.latest_dir, exist_ok=True)
+    checkpoint_path = os.path.join(proj.latest_dir, "checkpoint_latest.csv")
+    legacy_checkpoint_path = os.path.join(proj.output_dir, "checkpoint_latest.csv")
+
+    if file_rel_path:
+        source_csv = _resolve_csv_path(proj, file_rel_path)
+    elif os.path.exists(checkpoint_path):
+        source_csv = checkpoint_path
+    elif os.path.exists(legacy_checkpoint_path):
+        source_csv = legacy_checkpoint_path
+    else:
+        source_csv = proj.input_csv_path
+
+    df = pd.read_csv(source_csv, encoding="utf-8-sig")
+    df = normalize_dataframe_columns(df, proj)
+
+    memory_bank = learner.build_memory_bank(df, src_col, human_col)
+    existing_en = {item[0] for item in memory_bank}
+
+    full_json_files = glob.glob(os.path.join(knowledge_source_dir, "*_knowledge_full.json"))
+    if full_json_files:
+        with open(full_json_files[0], "r", encoding="utf-8") as f:
+            pack_data = json.load(f)
+            for pair in pack_data.get("golden_few_shot_pairs", []):
+                en = str(pair.get("en", "")).strip()
+                vi = str(pair.get("vi", "")).strip()
+                if en and vi and en not in existing_en:
+                    tokens = set(re.findall(r'\w+', en.lower()))
+                    memory_bank.append((en, vi, tokens))
+                    existing_en.add(en)
+
+    has_machine_tpp = "Machine translation" in df.columns
+
+    def _set_machine(idx: int, value: str) -> None:
+        df.at[idx, machine_col] = value
+        if has_machine_tpp:
+            df.at[idx, "Machine translation"] = value
+
+    # Giữ nguyên các dòng chỉ có tag, số hoặc ký tự đặc biệt (không gọi API)
+    for idx in df.index:
+        en_val = str(df.at[idx, src_col])
+        if str(df.at[idx, human_col]).strip() == "" and str(df.at[idx, machine_col]).strip() == "":
+            if not preprocessor.has_translatable_text(en_val):
+                _set_machine(idx, en_val)
+
+    target_indices = df[
+        (df[human_col].str.strip() == "") &
+        (df[machine_col].str.strip() == "")
+    ].index.tolist()
+
+    # Dùng lại bản dịch tay khớp tuyệt đối: không tốn API call. Chỉ áp dụng cho dòng không có khoảng trắng thừa
+    # hai đầu (kho mẫu đã strip nên chép thẳng sẽ làm mất khoảng trắng đó).
+    reused_from_memory = 0
+    if reuse_exact_matches and target_indices:
+        tm_exact: Dict[str, str] = {}
+        for en_m, vi_m, _ in memory_bank:
+            tm_exact.setdefault(en_m, vi_m)
+        remaining = []
+        for idx in target_indices:
+            en_val = str(df.at[idx, src_col])
+            vi_hit = tm_exact.get(en_val) if en_val == en_val.strip() else None
+            if vi_hit:
+                _set_machine(idx, vi_hit)
+                reused_from_memory += 1
+            else:
+                remaining.append(idx)
+        target_indices = remaining
+        if reused_from_memory:
+            df.to_csv(checkpoint_path, index=False, encoding="utf-8-sig")
+
+    # Gộp các dòng nguồn giống hệt nhau: chỉ dịch dòng đầu tiên ("leader"), các dòng sau chép kết quả.
+    followers: Dict[int, List[int]] = {}
+    leaders = list(target_indices)
+    if dedupe_identical_lines and target_indices:
+        groups: Dict[str, List[int]] = {}
+        for idx in target_indices:
+            groups.setdefault(str(df.at[idx, src_col]), []).append(idx)
+        leaders = [ids[0] for ids in groups.values()]          # giữ thứ tự xuất hiện đầu tiên (tăng dần)
+        followers = {ids[0]: ids[1:] for ids in groups.values() if len(ids) > 1}
+    duplicate_lines_merged = len(target_indices) - len(leaders)
+
+    dynamic_batches = build_dynamic_batches(
+        df=df,
+        target_indices=leaders,
+        src_col=src_col,
+        max_words=MAX_WORDS_PER_BATCH,
+        max_lines=MAX_LINES_PER_BATCH,
+        preprocessor=preprocessor,
+    )
+
+    workers = max(1, min(max_workers or MAX_WORKERS, len(dynamic_batches) or 1))
+
+    def _emit(event: Dict[str, Any]):
+        if progress_callback:
+            progress_callback(event)
+
+    _emit({
+        "phase": "init",
+        "pack_used": os.path.basename(knowledge_source_dir),
+        "source_csv": os.path.basename(source_csv),
+        "memory_count": len(memory_bank),
+        "glossary_count": len(learner.glossary),
+        "total_df_rows": len(df),
+        "total_lines": len(target_indices),
+        "total_batches": len(dynamic_batches),
+        "completed_lines": 0,
+        "current_batch": 0,
+        "reused_from_memory": reused_from_memory,
+        "duplicate_lines_merged": duplicate_lines_merged,
+        "workers": workers,
+    })
+
+    if not dynamic_batches and not reused_from_memory:
+        return {
+            "status": "done",
+            "completed_lines": 0,
+            "total_lines": 0,
+            "total_batches": 0,
+            "tag_warnings": 0,
+            "empty_responses": 0,
+            "reused_from_memory": 0,
+            "output_path": "",
+            "output_rel_path": "",
+            "history_path": "",
+            "pack_used": os.path.basename(knowledge_source_dir),
+            "message": "Tất cả các dòng đều đã có bản dịch!",
+        }
+
+    completed = 0
+    tag_warnings = 0
+    empty_responses = 0
+    done_batches = 0
+    api_stats: Dict[str, Any] = {}
+    stopped_by_user = False
+    fatal_errors: List[BaseException] = []
+
+    if dynamic_batches:
+        core = GeminiTranslatorCore()
+
+        # Ảnh chụp dạng list để luồng worker chỉ đọc; chỉ luồng chính ghi vào DataFrame.
+        src_l = df[src_col].tolist()
+        hum_l = df[human_col].tolist()
+        mac_l = df[machine_col].tolist()
+        overlay: Dict[int, str] = {}      # idx -> bản dịch mới, để ctx_before thấy kết quả lô trước trong cùng phân đoạn
+        stop_evt = threading.Event()
+        # Các lớp tiền/hậu xử lý (preprocessor, postprocessor, TF-IDF) chạy trong khóa này; phần chờ API (vài giây)
+        # nằm ngoài khóa nên vẫn song song. Phần CPU trong khóa chỉ cỡ trăm mili-giây mỗi lô.
+        cpu_lock = threading.RLock()
+        learner._ensure_tfidf_index(memory_bank)
+
+        def _ref(i: int) -> str:
+            return overlay.get(i) or str(hum_l[i]).strip() or str(mac_l[i]).strip()
+
+        def translate_one(batch_indices: List[int]) -> Dict[int, Any]:
+            with cpu_lock:
+                batch_payload = []
+                batch_en_raw = []
+                tag_maps: Dict[str, Dict[str, str]] = {}
+                for idx in batch_indices:
+                    # Dùng DataFrame index duy nhất để tránh trùng STT trong CSV làm ghi đè kết quả
+                    item_key = str(idx)
+                    en_raw = str(src_l[idx])
+                    masked_en, t_map = preprocessor.mask_tags(en_raw)
+                    tag_maps[item_key] = t_map
+                    batch_en_raw.append(en_raw)
+                    batch_payload.append({"id": item_key, "text": masked_en})
+
+                raw_style_examples = learner.retrieve_style_examples(batch_en_raw, memory_bank, top_k=8)
+                style_examples = []
+                for ex in raw_style_examples:
+                    m_en, m_vi = preprocessor.mask_example_pair(ex["source"], ex["human_translation"])
+                    style_examples.append({"source": m_en, "human_translation": m_vi})
+
+                matched_glossary = learner.get_matched_glossary(batch_en_raw)
+
+                first_idx, last_idx = batch_indices[0], batch_indices[-1]
+                ctx_before = []
+                for i in range(max(0, first_idx - 2), first_idx):
+                    ref_vi = _ref(i)
+                    if ref_vi:
+                        m_src, m_ref = preprocessor.mask_example_pair(str(src_l[i]), ref_vi)
+                        ctx_before.append(f"{m_src} => {m_ref}")
+
+                ctx_after = []
+                for i in range(last_idx + 1, min(len(src_l), last_idx + 3)):
+                    m_next, _ = preprocessor.mask_tags(str(src_l[i]))
+                    ctx_after.append(m_next)
+
+            def _call(items):
+                return core.translate_batch(
+                    batch_items=items,
+                    style_examples=style_examples,
+                    matched_glossary=matched_glossary,
+                    rules_text=learner.rules_text,
+                    neighbor_context=ctx_before + ctx_after,
+                    project_meta=proj.meta,
+                )
+
+            translated_map = _call(batch_payload)
+            missing_items = [it for it in batch_payload if not translated_map.get(it["id"])]
+            if missing_items and not stop_evt.is_set():
+                # Chỉ gọi lại đúng các ID bị thiếu/rỗng, 1 lần
+                try:
+                    translated_map.update(_call(missing_items))
+                except Exception as e:
+                    if is_auth_error(e):
+                        raise
+
+            results: Dict[int, Any] = {}
+            with cpu_lock:
+                for idx in batch_indices:
+                    item_key = str(idx)
+                    final_vi, missing_tags = postprocessor.unmask_and_repair_checked(
+                        translated_map.get(item_key, ""), tag_maps[item_key]
+                    )
+                    if final_vi:
+                        overlay[idx] = final_vi
+                        results[idx] = (final_vi, bool(missing_tags))
+            return results
+
+        def translate_resilient(batch_indices: List[int]):
+            """Lô lỗi (timeout, JSON hỏng...) được chia đôi và dịch lại; chỉ dòng đơn lẻ vẫn lỗi mới bị bỏ."""
+            try:
+                return translate_one(batch_indices), None
+            except Exception as e:
+                if is_auth_error(e):
+                    raise
+                if len(batch_indices) > 1 and not stop_evt.is_set():
+                    mid = len(batch_indices) // 2
+                    res_a, err_a = translate_resilient(batch_indices[:mid])
+                    res_b, err_b = translate_resilient(batch_indices[mid:])
+                    res_a.update(res_b)
+                    return res_a, err_a or err_b
+                return {}, e
+
+        result_q: "queue.Queue" = queue.Queue()
+
+        def worker(segment: List[List[int]]):
+            try:
+                for b in segment:
+                    if stop_evt.is_set():
+                        break
+                    try:
+                        res, err = translate_resilient(b)
+                        result_q.put((b, res, err))
+                    except Exception as e:   # lỗi xác thực hoặc lỗi không lường trước: dừng cả lần chạy
+                        fatal_errors.append(e)
+                        stop_evt.set()
+                        result_q.put((b, {}, e))
+            finally:
+                result_q.put(None)
+
+        seg_size = max(1, min(-(-len(dynamic_batches) // workers), SEGMENT_MAX_BATCHES))
+        segments = [dynamic_batches[i:i + seg_size] for i in range(0, len(dynamic_batches), seg_size)]
+
+        def apply_item(item) -> None:
+            nonlocal completed, tag_warnings, empty_responses, done_batches
+            batch, results, err = item
+            done_batches += 1
+            batch_filled = 0
+            for idx in batch:
+                dup_ids = followers.get(idx, [])
+                if idx in results:
+                    final_vi, warn = results[idx]
+                    for tgt in [idx, *dup_ids]:
+                        _set_machine(tgt, final_vi)
+                    batch_filled += 1 + len(dup_ids)
+                    tag_warnings += (1 + len(dup_ids)) if warn else 0
+                else:
+                    empty_responses += 1 + len(dup_ids)
+            completed += batch_filled
+            _emit({
+                "phase": "batch_done",
+                "current_batch": done_batches,
+                "total_batches": len(dynamic_batches),
+                "completed_lines": completed,
+                "total_lines": len(target_indices),
+                "batch_size": len(batch),
+                "tag_warnings": tag_warnings,
+                "empty_responses": empty_responses,
+            })
+
+        last_save = time.time()
+        alive = len(segments)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for seg in segments:
+                pool.submit(worker, seg)
+            try:
+                while alive:
+                    if stop_check and not stop_evt.is_set() and stop_check():
+                        stopped_by_user = True
+                        stop_evt.set()
+                    try:
+                        item = result_q.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        alive -= 1
+                        continue
+                    apply_item(item)
+                    if time.time() - last_save >= CHECKPOINT_EVERY_SECONDS:
+                        df.to_csv(checkpoint_path, index=False, encoding="utf-8-sig")
+                        last_save = time.time()
+            except KeyboardInterrupt:
+                stopped_by_user = True
+                stop_evt.set()
+
+        # Gom nốt các kết quả còn nằm trong hàng đợi (các lô đã dịch xong trước khi dừng)
+        while True:
+            try:
+                item = result_q.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                apply_item(item)
+
+        df.to_csv(checkpoint_path, index=False, encoding="utf-8-sig")
+        api_stats = core.get_stats()
+
+        if fatal_errors:
+            raise fatal_errors[0]
+
+        if stopped_by_user:
+            return {
+                "status": "stopped",
+                "completed_lines": completed,
+                "total_lines": len(target_indices),
+                "total_batches": len(dynamic_batches),
+                "current_batch": done_batches,
+                "tag_warnings": tag_warnings,
+                "empty_responses": empty_responses,
+                "reused_from_memory": reused_from_memory,
+                "api_stats": api_stats,
+                "output_path": checkpoint_path,
+                "output_rel_path": os.path.relpath(checkpoint_path, BASE_DIR),
+                "message": f"Đã tạm dừng an toàn sau {done_batches}/{len(dynamic_batches)} lô ({completed}/{len(target_indices)} dòng).",
+            }
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    latest_path, history_path = save_latest_and_history_csv(df, proj, ts)
+    rel_out = os.path.relpath(latest_path, BASE_DIR)
+    msg = f"Hoàn tất dịch {completed}/{len(target_indices)} dòng! Đã lưu: {rel_out}"
+    if reused_from_memory:
+        msg += f" (+{reused_from_memory} dòng dùng lại từ kho dịch tay, không gọi API)"
+    if empty_responses or tag_warnings:
+        msg += f" (Cảnh báo: {tag_warnings} dòng sửa tag, {empty_responses} dòng rỗng để dịch lại)"
+
+    return {
+        "status": "done",
+        "completed_lines": completed,
+        "total_lines": len(target_indices),
+        "total_batches": len(dynamic_batches),
+        "tag_warnings": tag_warnings,
+        "empty_responses": empty_responses,
+        "reused_from_memory": reused_from_memory,
+        "duplicate_lines_merged": duplicate_lines_merged,
+        "api_stats": api_stats,
+        "output_path": latest_path,
+        "output_rel_path": rel_out,
+        "history_path": history_path,
+        "pack_used": os.path.basename(knowledge_source_dir),
+        "message": msg,
+    }
+
+
+def run_benchmark_pipeline(
+    proj: ProjectConfig,
+    file_rel_path: Optional[str] = None,
+    include_all_rows: bool = False,
+) -> Dict[str, Any]:
+    """Đánh giá đối chiếu giữa bản dịch tay và bản dịch máy, lưu tóm tắt vào benchmarks/ & latest/."""
+    id_col = proj.columns["id"]
+    src_col = proj.columns["source"]
+    hum_col = proj.columns["human"]
+    mac_col = proj.columns["machine"]
+
+    target_csv = _resolve_csv_path(proj, file_rel_path)
+    df_raw = pd.read_csv(target_csv, encoding="utf-8-sig")
+    df_raw = normalize_dataframe_columns(df_raw, proj)
+
+    for col in [src_col, hum_col, mac_col]:
+        df_raw[col] = df_raw[col].astype(str).str.strip()
+
+    preprocessor = UniversalTextPreprocessor(proj.tags_path)
+
+    paired_rows = []
+    for idx, row in df_raw.iterrows():
+        hu_txt = row[hum_col]
+        ma_txt = row[mac_col]
+        if hu_txt and hu_txt.lower() != "nan" and ma_txt and ma_txt.lower() != "nan":
+            sim = round(fuzz.ratio(hu_txt, ma_txt), 2)
+            wc = preprocessor.count_words(hu_txt)
+            paired_rows.append({
+                "row_index": int(idx),
+                "id": str(row[id_col]) if id_col in df_raw.columns and str(row[id_col]).strip() else str(idx + 1),
+                "category": "UI" if wc < 5 else "Lore",
+                "is_exact": hu_txt == ma_txt,
+                "similarity": sim,
+                "source": row[src_col],
+                "human": hu_txt,
+                "machine": ma_txt,
+            })
+
+    total_rows = len(df_raw)
+    paired_count = len(paired_rows)
+    if paired_count == 0:
+        return {
+            "status": "empty",
+            "analyzed_file": os.path.basename(target_csv),
+            "total_rows": total_rows,
+            "paired_count": 0,
+            "message": "Chưa có dòng nào có đồng thời cả Best translation và Machine translation để đối chiếu.",
+        }
+
+    df_eval = pd.DataFrame(paired_rows)
+    exact_count = int(df_eval["is_exact"].sum())
+    exact_rate = round(exact_count / paired_count * 100, 2)
+    avg_sim = round(float(df_eval["similarity"].mean()), 2)
+
+    ui_df = df_eval[df_eval["category"] == "UI"]
+    lore_df = df_eval[df_eval["category"] == "Lore"]
+
+    ui_stats = {
+        "count": int(len(ui_df)),
+        "exact_rate": round(float(ui_df["is_exact"].mean() * 100), 2) if not ui_df.empty else 0.0,
+        "avg_sim": round(float(ui_df["similarity"].mean()), 2) if not ui_df.empty else 0.0,
+    }
+    lore_stats = {
+        "count": int(len(lore_df)),
+        "exact_rate": round(float(lore_df["is_exact"].mean() * 100), 2) if not lore_df.empty else 0.0,
+        "avg_sim": round(float(lore_df["similarity"].mean()), 2) if not lore_df.empty else 0.0,
+    }
+
+    worst_cases = df_eval.sort_values("similarity", ascending=True).head(25).to_dict(orient="records")
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    summary_payload = {
+        "project": proj.project_name,
+        "analyzed_file": os.path.basename(target_csv),
+        "timestamp": ts,
+        "total_rows": total_rows,
+        "paired_count": paired_count,
+        "exact_count": exact_count,
+        "exact_rate": exact_rate,
+        "avg_sim": avg_sim,
+        "ui_stats": ui_stats,
+        "lore_stats": lore_stats,
+    }
+    _, bench_path = save_latest_and_benchmark_text(
+        content=json.dumps(summary_payload, ensure_ascii=False, indent=2),
+        proj=proj,
+        prefix="BENCHMARK_SUMMARY",
+        ext="json",
+        timestamp=ts,
+    )
+
+    result = {
+        "status": "ok",
+        **summary_payload,
+        "worst_cases": worst_cases,
+        "saved_report": os.path.relpath(bench_path, BASE_DIR),
+    }
+    if include_all_rows:
+        result["all_rows"] = paired_rows
+    return result

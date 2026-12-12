@@ -588,7 +588,7 @@
   </div>
 
 <script>
-  const ROW_EST_HEIGHT = 36;
+  const ROW_MIN_HEIGHT = 36;
   const BUFFER_ROWS = 12;
 
   const state = {
@@ -606,6 +606,7 @@
     },
     rows: [],
     filteredIndices: [],
+    rowOffsets: [0],
     sel: { r1: 0, c1: 4, r2: 0, c2: 4 },
     isDragging: false,
     isFillDragging: false,
@@ -618,9 +619,24 @@
     redoStack: [],
     lastSuggestedGlossary: {},
     pollTimer: null,
+    scrollRafPending: false,
   };
 
   const TAG_REGEX = /(<[^>]+>|\{\{[^}]+\}\}|\{[^}]+\}|\[[a-zA-Z0-9_]+\]|\\[nrt]|\\[vVcCnNiIgGpP]\[\d+\]|%[-+0 #]*\d*(?:\.\d+)?[sdifuxX%])/g;
+
+  async function apiFetch(url, options = {}) {
+    const res = await fetch(url, options);
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = {};
+    }
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status} (${url})`);
+    }
+    return data;
+  }
 
   function colToLetter(idx) {
     let s = "", n = idx + 1;
@@ -633,7 +649,11 @@
   }
 
   function escapeHtml(str) {
-    return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
   }
 
   function highlightTags(text) {
@@ -670,6 +690,94 @@
     };
   }
 
+  function parseTsv(raw) {
+    const text = String(raw || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const rows = [];
+    let row = [];
+    let cell = "";
+    let inQuotes = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') {
+            cell += '"';
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          cell += ch;
+        }
+      } else {
+        if (ch === '"' && cell === "") {
+          inQuotes = true;
+        } else if (ch === "\t") {
+          row.push(cell);
+          cell = "";
+        } else if (ch === "\n") {
+          row.push(cell);
+          rows.push(row);
+          row = [];
+          cell = "";
+        } else {
+          cell += ch;
+        }
+      }
+    }
+    if (cell !== "" || row.length > 0) {
+      row.push(cell);
+      rows.push(row);
+    }
+    // Bỏ dòng trống cuối cùng do trình duyệt/Excel tự thêm khi copy
+    if (rows.length > 1 && rows[rows.length - 1].length === 1 && rows[rows.length - 1][0] === "") {
+      rows.pop();
+    }
+    return rows;
+  }
+
+  function estimateRowHeight(realIdx) {
+    const row = state.rows[realIdx];
+    let maxLines = 1;
+    for (let cIdx = 0; cIdx < state.columns.length; cIdx++) {
+      const col = state.columns[cIdx];
+      const val = String(row[col] ?? "");
+      if (!val) continue;
+      const colW = Math.max(80, (state.colWidths[cIdx] || 220) - 16);
+      const charsPerLine = Math.max(10, Math.floor(colW / 7.2));
+      const segments = val.split("\n");
+      let lines = 0;
+      for (const seg of segments) {
+        lines += Math.max(1, Math.ceil(seg.length / charsPerLine));
+      }
+      if (lines > maxLines) maxLines = lines;
+    }
+    return Math.max(ROW_MIN_HEIGHT, 12 + maxLines * 18);
+  }
+
+  function recomputeRowOffsets() {
+    const offsets = new Array(state.filteredIndices.length + 1);
+    offsets[0] = 0;
+    for (let i = 0; i < state.filteredIndices.length; i++) {
+      offsets[i + 1] = offsets[i] + estimateRowHeight(state.filteredIndices[i]);
+    }
+    state.rowOffsets = offsets;
+    document.getElementById("vSpacer").style.height = `${offsets[offsets.length - 1]}px`;
+  }
+
+  function findRowAtOffset(y) {
+    const offsets = state.rowOffsets;
+    let lo = 0;
+    let hi = Math.max(0, state.filteredIndices.length - 1);
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid + 1] <= y) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
   // Undo / Redo History
   function pushUndo(changes) {
     if (!changes || changes.length === 0) return;
@@ -685,6 +793,7 @@
       state.rows[ch.realIdx][ch.col] = useNewVal ? ch.newVal : ch.oldVal;
     });
     state.dirty = true;
+    recomputeRowOffsets();
     renderVisibleRows();
     syncFormulaBar();
     updateStatusBar();
@@ -713,30 +822,67 @@
 
   // Load Data
   async function init() {
-    const res = await fetch("/api/projects");
-    const data = await res.json();
-    const sel = document.getElementById("projectSelect");
-    sel.innerHTML = data.projects.map(p => `<option value="${p}">${p}</option>`).join("");
-    if (data.projects.length > 0) await loadProject(data.projects[0]);
+    try {
+      const data = await apiFetch("/api/projects");
+      const sel = document.getElementById("projectSelect");
+      sel.innerHTML = data.projects.map(p => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`).join("");
+      if (data.projects.length > 0) {
+        await loadProject(data.projects[0]);
+      } else {
+        updateStatusBar("Chưa có dự án nào trong data/input/");
+      }
+    } catch (err) {
+      updateStatusBar("❌ " + err.message);
+    }
   }
 
   async function loadProject(projectName, preferredRelPath = null) {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    document.getElementById("jobBanner").classList.remove("open");
+    document.getElementById("btnRunMain").disabled = false;
+    document.getElementById("btnStopMain").style.display = "none";
+
     state.project = projectName;
-    const res = await fetch(`/api/project/${encodeURIComponent(projectName)}/files`);
-    const data = await res.json();
-    const fSel = document.getElementById("fileSelect");
-    fSel.innerHTML = data.files.map(f => `<option value="${f.rel_path}">${f.label}</option>`).join("");
-    if (preferredRelPath && data.files.some(f => f.rel_path === preferredRelPath)) {
-      fSel.value = preferredRelPath;
-      await loadCsv(preferredRelPath);
-    } else if (data.files.length > 0) {
-      await loadCsv(data.files[0].rel_path);
+    try {
+      const data = await apiFetch(`/api/project/${encodeURIComponent(projectName)}/files`);
+      const fSel = document.getElementById("fileSelect");
+      fSel.innerHTML = data.files.map(f => `<option value="${escapeHtml(f.rel_path)}">${escapeHtml(f.label)}</option>`).join("");
+      if (preferredRelPath && data.files.some(f => f.rel_path === preferredRelPath)) {
+        fSel.value = preferredRelPath;
+        await loadCsv(preferredRelPath);
+      } else if (data.files.length > 0) {
+        await loadCsv(data.files[0].rel_path);
+      } else {
+        state.rows = [];
+        state.filteredIndices = [];
+        recomputeRowOffsets();
+        renderVisibleRows();
+        updateStatusBar("Dự án chưa có file CSV nào.");
+      }
+      await checkRunningJob();
+    } catch (err) {
+      alert(err.message);
+      updateStatusBar("❌ " + err.message);
+    }
+  }
+
+  async function checkRunningJob() {
+    if (!state.project) return;
+    try {
+      const job = await apiFetch(`/api/translate/status?project=${encodeURIComponent(state.project)}`);
+      if (job.status === "running") {
+        startPollingJob();
+      }
+    } catch {
+      // Bỏ qua lỗi kiểm tra trạng thái ban đầu
     }
   }
 
   async function loadCsv(fileRelPath) {
-    const res = await fetch(`/api/load_csv?project=${encodeURIComponent(state.project)}&file_rel_path=${encodeURIComponent(fileRelPath)}`);
-    const data = await res.json();
+    const data = await apiFetch(`/api/load_csv?project=${encodeURIComponent(state.project)}&file_rel_path=${encodeURIComponent(fileRelPath)}`);
     state.fileRelPath = data.file_rel_path;
     state.columns = data.columns;
     state.columnsMap = data.columns_map;
@@ -747,7 +893,7 @@
     updateUndoButtons();
 
     const availWidth = Math.max(900, window.innerWidth - 65);
-    const baseW = Math.floor(availWidth / state.columns.length);
+    const baseW = Math.floor(availWidth / Math.max(1, state.columns.length));
     state.colWidths = state.columns.map(() => baseW);
 
     const bestColIdx = Math.max(0, state.columns.indexOf(state.columnsMap.human));
@@ -797,13 +943,22 @@
     state.sel.r1 = Math.min(state.sel.r1, maxR);
     state.sel.r2 = Math.min(state.sel.r2, maxR);
 
-    document.getElementById("vSpacer").style.height = `${state.filteredIndices.length * ROW_EST_HEIGHT}px`;
+    recomputeRowOffsets();
     renderVisibleRows();
     syncFormulaBar();
     updateStatusBar();
   }
 
-  // Render Header + Column Resizing
+  function applyColumnWidthDom(cIdx) {
+    const w = state.colWidths[cIdx];
+    const th = document.querySelector(`.th-cell[data-cidx="${cIdx}"]`);
+    if (th) th.style.width = `${w}px`;
+    document.querySelectorAll(`.s-cell[data-cidx="${cIdx}"]`).forEach(cell => {
+      cell.style.width = `${w}px`;
+    });
+  }
+
+  // Render Header + Column Resizing (Event delegation + light DOM resize)
   function renderHeader() {
     const header = document.getElementById("sheetHeader");
     let html = `<div class="th-cell corner"></div>`;
@@ -821,25 +976,60 @@
         </div>`;
     });
     header.innerHTML = html;
+  }
 
-    header.querySelectorAll(".col-resizer").forEach(resizer => {
-      resizer.addEventListener("mousedown", (e) => {
-        e.stopPropagation();
-        const cIdx = Number(resizer.dataset.cidx);
-        const startX = e.clientX;
-        const startW = state.colWidths[cIdx];
-        const onMove = (ev) => {
-          state.colWidths[cIdx] = Math.max(80, startW + (ev.clientX - startX));
-          renderHeader();
-          renderVisibleRows();
-        };
-        const onUp = () => {
-          window.removeEventListener("mousemove", onMove);
-          window.removeEventListener("mouseup", onUp);
-        };
-        window.addEventListener("mousemove", onMove);
-        window.addEventListener("mouseup", onUp);
-      });
+  document.getElementById("sheetHeader").addEventListener("mousedown", (e) => {
+    const resizer = e.target.closest(".col-resizer");
+    if (!resizer) return;
+    e.stopPropagation();
+    const cIdx = Number(resizer.dataset.cidx);
+    const startX = e.clientX;
+    const startW = state.colWidths[cIdx];
+    const onMove = (ev) => {
+      state.colWidths[cIdx] = Math.max(80, startW + (ev.clientX - startX));
+      applyColumnWidthDom(cIdx);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      recomputeRowOffsets();
+      renderVisibleRows();
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  });
+
+  // Cập nhật nhanh CSS selection trên các dòng đang hiển thị (không rebuild DOM)
+  function updateSelectionUI() {
+    const vRows = document.getElementById("vRows");
+    const { minR, maxR, minC, maxC } = getNormRange();
+
+    vRows.querySelectorAll(".fill-handle").forEach(el => el.remove());
+
+    vRows.querySelectorAll(".s-row").forEach(tr => {
+      const pos = Number(tr.dataset.pos);
+      tr.classList.toggle("row-highlight", pos >= minR && pos <= maxR);
+    });
+
+    vRows.querySelectorAll(".s-cell[data-cidx]").forEach(cell => {
+      const pos = Number(cell.dataset.pos);
+      const cIdx = Number(cell.dataset.cidx);
+      const isActive = (pos === state.sel.r1 && cIdx === state.sel.c1);
+      const inRange = (pos >= minR && pos <= maxR && cIdx >= minC && cIdx <= maxC);
+
+      cell.classList.toggle("active-cell", isActive);
+      cell.classList.toggle("in-range", inRange);
+      cell.classList.toggle("range-top", inRange && pos === minR);
+      cell.classList.toggle("range-bottom", inRange && pos === maxR);
+      cell.classList.toggle("range-left", inRange && cIdx === minC);
+      cell.classList.toggle("range-right", inRange && cIdx === maxC);
+
+      if (pos === maxR && cIdx === maxC) {
+        const fh = document.createElement("div");
+        fh.className = "fill-handle";
+        fh.title = "Kéo xuống để điền tự động";
+        cell.appendChild(fh);
+      }
     });
   }
 
@@ -856,10 +1046,10 @@
 
     const scrollTop = vp.scrollTop;
     const viewH = vp.clientHeight || 600;
-    const startPos = Math.max(0, Math.floor(scrollTop / ROW_EST_HEIGHT) - BUFFER_ROWS);
-    const endPos = Math.min(total - 1, Math.ceil((scrollTop + viewH) / ROW_EST_HEIGHT) + BUFFER_ROWS);
+    const startPos = Math.max(0, findRowAtOffset(scrollTop) - BUFFER_ROWS);
+    const endPos = Math.min(total - 1, findRowAtOffset(scrollTop + viewH) + BUFFER_ROWS);
 
-    vRows.style.transform = `translateY(${startPos * ROW_EST_HEIGHT}px)`;
+    vRows.style.transform = `translateY(${state.rowOffsets[startPos]}px)`;
 
     const { minR, maxR, minC, maxC } = getNormRange();
     const humCol = state.columnsMap.human;
@@ -869,20 +1059,17 @@
     for (let pos = startPos; pos <= endPos; pos++) {
       const realIdx = state.filteredIndices[pos];
       const row = state.rows[realIdx];
+      const rowH = state.rowOffsets[pos + 1] - state.rowOffsets[pos];
       const tr = document.createElement("div");
       tr.className = "s-row";
-      tr.style.minHeight = `${ROW_EST_HEIGHT}px`;
+      tr.dataset.pos = pos;
+      tr.style.minHeight = `${rowH}px`;
       if (pos >= minR && pos <= maxR) tr.classList.add("row-highlight");
 
       const idxCell = document.createElement("div");
       idxCell.className = "s-cell row-idx";
+      idxCell.dataset.pos = pos;
       idxCell.textContent = pos + 1;
-      idxCell.addEventListener("mousedown", () => {
-        if (state.isEditing) commitInlineEdit();
-        state.sel = { r1: pos, c1: 0, r2: pos, c2: state.columns.length - 1 };
-        renderVisibleRows();
-        syncFormulaBar();
-      });
       tr.appendChild(idxCell);
 
       state.columns.forEach((col, cIdx) => {
@@ -917,44 +1104,8 @@
           const fh = document.createElement("div");
           fh.className = "fill-handle";
           fh.title = "Kéo xuống để điền tự động";
-          fh.addEventListener("mousedown", (e) => {
-            e.stopPropagation();
-            state.isFillDragging = true;
-            state.fillTargetRow = maxR;
-          });
           cell.appendChild(fh);
         }
-
-        cell.addEventListener("mousedown", (e) => {
-          if (e.button !== 0) return;
-          if (state.isEditing) commitInlineEdit();
-          if (e.shiftKey) {
-            state.sel.r2 = pos;
-            state.sel.c2 = cIdx;
-          } else {
-            state.sel = { r1: pos, c1: cIdx, r2: pos, c2: cIdx };
-            state.isDragging = true;
-          }
-          renderVisibleRows();
-          syncFormulaBar();
-        });
-
-        cell.addEventListener("mouseenter", () => {
-          if (state.isDragging) {
-            state.sel.r2 = pos;
-            state.sel.c2 = cIdx;
-            renderVisibleRows();
-            syncFormulaBar();
-          } else if (state.isFillDragging && pos >= maxR) {
-            state.fillTargetRow = pos;
-            state.sel.r2 = pos;
-            renderVisibleRows();
-          }
-        });
-
-        cell.addEventListener("dblclick", () => {
-          openInlineEditor(pos, cIdx, false);
-        });
 
         tr.appendChild(cell);
       });
@@ -965,6 +1116,77 @@
     vRows.innerHTML = "";
     vRows.appendChild(frag);
   }
+
+  // Event delegation trên #vRows thay vì gắn hàng trăm listener mỗi lần render
+  const vRowsEl = document.getElementById("vRows");
+  vRowsEl.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+
+    const fh = e.target.closest(".fill-handle");
+    if (fh) {
+      e.stopPropagation();
+      const { maxR } = getNormRange();
+      state.isFillDragging = true;
+      state.fillTargetRow = maxR;
+      return;
+    }
+
+    const idxCell = e.target.closest(".s-cell.row-idx");
+    if (idxCell) {
+      if (state.isEditing) commitInlineEdit();
+      const pos = Number(idxCell.dataset.pos);
+      state.sel = { r1: pos, c1: 0, r2: pos, c2: Math.max(0, state.columns.length - 1) };
+      updateSelectionUI();
+      syncFormulaBar();
+      updateStatusBar();
+      return;
+    }
+
+    const cell = e.target.closest(".s-cell[data-cidx]");
+    if (!cell) return;
+    if (state.isEditing) commitInlineEdit();
+    const pos = Number(cell.dataset.pos);
+    const cIdx = Number(cell.dataset.cidx);
+    if (e.shiftKey) {
+      state.sel.r2 = pos;
+      state.sel.c2 = cIdx;
+    } else {
+      state.sel = { r1: pos, c1: cIdx, r2: pos, c2: cIdx };
+      state.isDragging = true;
+    }
+    updateSelectionUI();
+    syncFormulaBar();
+    updateStatusBar();
+  });
+
+  vRowsEl.addEventListener("mouseover", (e) => {
+    if (!state.isDragging && !state.isFillDragging) return;
+    const cell = e.target.closest(".s-cell[data-cidx]");
+    if (!cell) return;
+    const pos = Number(cell.dataset.pos);
+    const cIdx = Number(cell.dataset.cidx);
+
+    if (state.isDragging) {
+      state.sel.r2 = pos;
+      state.sel.c2 = cIdx;
+      updateSelectionUI();
+      syncFormulaBar();
+      updateStatusBar();
+    } else if (state.isFillDragging) {
+      const { maxR } = getNormRange();
+      if (pos >= maxR) {
+        state.fillTargetRow = pos;
+        state.sel.r2 = pos;
+        updateSelectionUI();
+      }
+    }
+  });
+
+  vRowsEl.addEventListener("dblclick", (e) => {
+    const cell = e.target.closest(".s-cell[data-cidx]");
+    if (!cell) return;
+    openInlineEditor(Number(cell.dataset.pos), Number(cell.dataset.cidx), false);
+  });
 
   window.addEventListener("mouseup", () => {
     if (state.isFillDragging) {
@@ -987,6 +1209,7 @@
         }
         pushUndo(changes);
       }
+      recomputeRowOffsets();
       renderVisibleRows();
       updateStatusBar();
     }
@@ -994,7 +1217,12 @@
   });
 
   document.getElementById("viewport").addEventListener("scroll", () => {
-    if (!state.isEditing) renderVisibleRows();
+    if (state.isEditing || state.scrollRafPending) return;
+    state.scrollRafPending = true;
+    requestAnimationFrame(() => {
+      state.scrollRafPending = false;
+      if (!state.isEditing) renderVisibleRows();
+    });
   });
 
   // Inline Editor
@@ -1044,6 +1272,7 @@
     if (newVal !== oldVal) {
       state.rows[realIdx][col] = newVal;
       pushUndo([{ realIdx, col, oldVal, newVal }]);
+      recomputeRowOffsets();
     }
 
     if (moveRowDelta !== 0 || moveColDelta !== 0) {
@@ -1106,6 +1335,7 @@
     if (oldVal !== newVal) {
       state.rows[realIdx][col] = newVal;
       pushUndo([{ realIdx, col, oldVal, newVal }]);
+      recomputeRowOffsets();
       renderVisibleRows();
       updateStatusBar();
     }
@@ -1113,8 +1343,8 @@
 
   function ensureRowInView(pos) {
     const vp = document.getElementById("viewport");
-    const targetTop = pos * ROW_EST_HEIGHT;
-    const targetBottom = targetTop + ROW_EST_HEIGHT;
+    const targetTop = state.rowOffsets[pos] ?? 0;
+    const targetBottom = state.rowOffsets[pos + 1] ?? (targetTop + ROW_MIN_HEIGHT);
     if (targetTop < vp.scrollTop) {
       vp.scrollTop = targetTop;
     } else if (targetBottom > vp.scrollTop + vp.clientHeight - 36) {
@@ -1157,6 +1387,7 @@
       }
     }
     pushUndo(changes);
+    recomputeRowOffsets();
     moveSelection(maxR + 1, state.columns.indexOf(humCol), false);
   }
 
@@ -1194,7 +1425,7 @@
     const raw = e.clipboardData.getData("text/plain");
     if (!raw) return;
 
-    const matrix = raw.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").map(line => line.split("\t"));
+    const matrix = parseTsv(raw);
     const startR = Math.min(state.sel.r1, state.sel.r2);
     const startC = Math.min(state.sel.c1, state.sel.c2);
     const changes = [];
@@ -1203,11 +1434,10 @@
       const targetPos = startR + dr;
       if (targetPos >= state.filteredIndices.length) return;
       const realIdx = state.filteredIndices[targetPos];
-      rowArr.forEach((val, dc) => {
+      rowArr.forEach((cleanVal, dc) => {
         const targetCol = startC + dc;
         if (targetCol >= state.columns.length) return;
         const colName = state.columns[targetCol];
-        const cleanVal = val.replace(/^"|"$/g, "").replace(/""/g, '"');
         const oldVal = String(state.rows[realIdx][colName] ?? "");
         if (oldVal !== cleanVal) {
           changes.push({ realIdx, col: colName, oldVal, newVal: cleanVal });
@@ -1217,6 +1447,7 @@
     });
 
     pushUndo(changes);
+    recomputeRowOffsets();
     renderVisibleRows();
     syncFormulaBar();
     updateStatusBar(`Đã dán ${changes.length} ô`);
@@ -1234,6 +1465,7 @@
     state.dirty = true;
     updateTargetColDropdown();
     renderHeader();
+    recomputeRowOffsets();
     renderVisibleRows();
   });
 
@@ -1256,37 +1488,47 @@
 
   window.deleteColumn = function(cIdx) {
     const colName = state.columns[cIdx];
-    if (!confirm(`Xóa cột "${colName}" khỏi bảng?`)) return;
+    if ([state.columnsMap.source, state.columnsMap.human, state.columnsMap.machine].includes(colName)) {
+      if (!confirm(`"${colName}" là cột chính của pipeline dịch. Bạn vẫn muốn xóa khỏi bảng?`)) return;
+    } else if (!confirm(`Xóa cột "${colName}" khỏi bảng?`)) {
+      return;
+    }
     state.columns.splice(cIdx, 1);
     state.colWidths.splice(cIdx, 1);
     state.rows.forEach(r => delete r[colName]);
-    state.sel.c1 = Math.min(state.sel.c1, state.columns.length - 1);
+    state.sel.c1 = Math.max(0, Math.min(state.sel.c1, state.columns.length - 1));
     state.sel.c2 = state.sel.c1;
     state.dirty = true;
     updateTargetColDropdown();
     renderHeader();
+    recomputeRowOffsets();
     renderVisibleRows();
   };
 
   // Save CSV
   async function saveCsv(saveAsNew = false) {
+    if (!state.project || !state.fileRelPath) return;
     if (state.isEditing) commitInlineEdit();
-    const res = await fetch("/api/save_csv", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        project: state.project,
-        file_rel_path: state.fileRelPath,
-        columns: state.columns,
-        rows: state.rows,
-        save_as_new_version: saveAsNew,
-      }),
-    });
-    const data = await res.json();
-    if (data.status === "ok") {
+    try {
+      const data = await apiFetch("/api/save_csv", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project: state.project,
+          file_rel_path: state.fileRelPath,
+          columns: state.columns,
+          rows: state.rows,
+          columns_map: state.columnsMap,
+          save_as_new_version: saveAsNew,
+        }),
+      });
       state.dirty = false;
       updateStatusBar(`✅ Đã lưu tại: ${data.saved_path}`);
       if (saveAsNew) await loadProject(state.project, data.saved_path);
+    } catch (err) {
+      alert("Lỗi khi lưu CSV: " + err.message);
+      updateStatusBar("❌ " + err.message);
+      throw err;
     }
   }
 
@@ -1307,20 +1549,18 @@
   // PIPELINE 1: TRAIN (train.ipynb)
   // =========================================================================
   document.getElementById("btnRunTrain").addEventListener("click", async () => {
-    if (state.dirty) await saveCsv(false);
     const btn = document.getElementById("btnRunTrain");
     btn.disabled = true;
     btn.textContent = "Đang Train...";
     updateStatusBar("⏳ Đang phân tích các câu dịch tay và đóng gói bộ tri thức (knowledge_pack)...");
 
     try {
-      const res = await fetch("/api/run_train", {
+      if (state.dirty) await saveCsv(false);
+      const data = await apiFetch("/api/run_train", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project: state.project, file_rel_path: state.fileRelPath, use_ai_style: true }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Lỗi khi chạy Train");
 
       state.lastSuggestedGlossary = data.suggested_glossary || {};
       const sugEntries = Object.entries(state.lastSuggestedGlossary);
@@ -1356,43 +1596,55 @@
     let cur = {};
     try { cur = JSON.parse(document.getElementById("glossaryEditor").value || "{}"); } catch {}
     const merged = { ...cur, ...state.lastSuggestedGlossary };
-    document.getElementById("glossaryEditor").value = JSON.stringify(merged, null, 2);
-    await fetch("/api/save_config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        project: state.project,
-        glossary: merged,
-        rules: document.getElementById("rulesEditor").value,
-      }),
-    });
-    closeModal("trainModal");
-    updateStatusBar(`✅ Đã gộp ${Object.keys(state.lastSuggestedGlossary).length} thuật ngữ vào glossary.json`);
+    try {
+      await apiFetch("/api/save_config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project: state.project,
+          glossary: merged,
+          rules: document.getElementById("rulesEditor").value,
+        }),
+      });
+      document.getElementById("glossaryEditor").value = JSON.stringify(merged, null, 2);
+      closeModal("trainModal");
+      updateStatusBar(`✅ Đã gộp ${Object.keys(state.lastSuggestedGlossary).length} thuật ngữ vào glossary.json`);
+    } catch (err) {
+      alert("Lỗi khi lưu glossary: " + err.message);
+    }
   });
 
   // =========================================================================
   // PIPELINE 2: MAIN TRANSLATION (main.ipynb)
   // =========================================================================
   document.getElementById("btnRunMain").addEventListener("click", async () => {
-    if (state.dirty) await saveCsv(false);
-    const res = await fetch("/api/translate/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project: state.project, file_rel_path: state.fileRelPath }),
-    });
-    const data = await res.json();
-    if (data.status === "started" || data.status === "already_running") {
-      startPollingJob();
+    try {
+      if (state.dirty) await saveCsv(false);
+      const data = await apiFetch("/api/translate/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project: state.project, file_rel_path: state.fileRelPath }),
+      });
+      if (data.status === "started" || data.status === "already_running") {
+        startPollingJob();
+      }
+    } catch (err) {
+      alert(err.message);
+      updateStatusBar("❌ " + err.message);
     }
   });
 
   document.getElementById("btnStopMain").addEventListener("click", async () => {
-    await fetch("/api/translate/stop", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project: state.project }),
-    });
-    document.getElementById("jobMsg").textContent = "Đang chờ hoàn tất lô hiện tại để dừng an toàn...";
+    try {
+      await apiFetch("/api/translate/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project: state.project }),
+      });
+      document.getElementById("jobMsg").textContent = "Đang chờ hoàn tất lô hiện tại để dừng an toàn...";
+    } catch (err) {
+      alert(err.message);
+    }
   });
 
   function startPollingJob() {
@@ -1405,25 +1657,31 @@
 
     if (state.pollTimer) clearInterval(state.pollTimer);
     state.pollTimer = setInterval(async () => {
-      const res = await fetch(`/api/translate/status?project=${encodeURIComponent(state.project)}`);
-      const job = await res.json();
+      try {
+        const job = await apiFetch(`/api/translate/status?project=${encodeURIComponent(state.project)}`);
+        const pct = job.total_lines > 0 ? Math.min(100, Math.round((job.completed_lines / job.total_lines) * 100)) : 0;
+        document.getElementById("jobProgressFill").style.width = `${pct}%`;
+        document.getElementById("jobMsg").textContent = `${job.message || ""} (${pct}%)`;
 
-      const pct = job.total_lines > 0 ? Math.min(100, Math.round((job.completed_lines / job.total_lines) * 100)) : 0;
-      document.getElementById("jobProgressFill").style.width = `${pct}%`;
-      document.getElementById("jobMsg").textContent = `${job.message || ""} (${pct}%)`;
+        if (job.status === "done" || job.status === "stopped" || job.status === "error" || job.status === "idle") {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+          runBtn.disabled = false;
+          stopBtn.style.display = "none";
+          updateStatusBar(job.message || "");
 
-      if (job.status === "done" || job.status === "stopped" || job.status === "error") {
+          if (job.output_rel_path) {
+            await loadProject(state.project, job.output_rel_path);
+          } else {
+            await loadProject(state.project, state.fileRelPath);
+          }
+        }
+      } catch (err) {
         clearInterval(state.pollTimer);
         state.pollTimer = null;
         runBtn.disabled = false;
         stopBtn.style.display = "none";
-        updateStatusBar(job.message || "");
-
-        if (job.output_rel_path) {
-          await loadProject(state.project, job.output_rel_path);
-        } else {
-          await loadProject(state.project, state.fileRelPath);
-        }
+        updateStatusBar("❌ Mất kết nối khi theo dõi dịch: " + err.message);
       }
     }, 1500);
   }
@@ -1432,18 +1690,17 @@
   // PIPELINE 3: BENCHMARK (benchmark.ipynb)
   // =========================================================================
   document.getElementById("btnRunBenchmark").addEventListener("click", async () => {
-    if (state.dirty) await saveCsv(false);
     const btn = document.getElementById("btnRunBenchmark");
     btn.disabled = true;
     btn.textContent = "Đang chấm điểm...";
 
     try {
-      const res = await fetch("/api/run_benchmark", {
+      if (state.dirty) await saveCsv(false);
+      const data = await apiFetch("/api/run_benchmark", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project: state.project, file_rel_path: state.fileRelPath }),
       });
-      const data = await res.json();
       if (data.status === "empty") {
         alert(data.message);
         return;
@@ -1488,6 +1745,9 @@
         </table>
       `;
       document.getElementById("benchmarkModal").classList.add("open");
+    } catch (err) {
+      alert(err.message);
+      updateStatusBar("❌ " + err.message);
     } finally {
       btn.disabled = false;
       btn.textContent = "Benchmark";
@@ -1511,7 +1771,12 @@
     const q = document.getElementById("findInput").value;
     if (!q) return null;
     const isRx = document.getElementById("regexCheck").checked;
-    return new RegExp(isRx ? q : q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+    try {
+      return new RegExp(isRx ? q : q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+    } catch (err) {
+      alert("Regex không hợp lệ: " + err.message);
+      return null;
+    }
   }
 
   document.getElementById("btnFindNext").addEventListener("click", () => {
@@ -1542,6 +1807,7 @@
     if (newVal !== oldVal) {
       state.rows[realIdx][col] = newVal;
       pushUndo([{ realIdx, col, oldVal, newVal }]);
+      recomputeRowOffsets();
       renderVisibleRows();
       syncFormulaBar();
     }
@@ -1563,6 +1829,7 @@
     });
     if (changes.length > 0) {
       pushUndo(changes);
+      recomputeRowOffsets();
       renderVisibleRows();
       syncFormulaBar();
       updateStatusBar(`Đã thay thế tại ${changes.length} dòng.`);
@@ -1571,11 +1838,11 @@
 
   // UI Bindings
   document.getElementById("projectSelect").addEventListener("change", e => loadProject(e.target.value));
-  document.getElementById("fileSelect").addEventListener("change", e => loadCsv(e.target.value));
+  document.getElementById("fileSelect").addEventListener("change", e => loadCsv(e.target.value).catch(err => alert(err.message)));
   document.getElementById("statusFilter").addEventListener("change", applyFilters);
   document.getElementById("quickSearch").addEventListener("input", applyFilters);
-  document.getElementById("btnSave").addEventListener("click", () => saveCsv(false));
-  document.getElementById("btnSaveAs").addEventListener("click", () => saveCsv(true));
+  document.getElementById("btnSave").addEventListener("click", () => saveCsv(false).catch(() => {}));
+  document.getElementById("btnSaveAs").addEventListener("click", () => saveCsv(true).catch(() => {}));
   document.getElementById("btnUndo").addEventListener("click", undo);
   document.getElementById("btnRedo").addEventListener("click", redo);
 
@@ -1606,13 +1873,17 @@
       return alert("Lỗi cú pháp JSON trong glossary.json: " + err.message);
     }
     const rules = document.getElementById("rulesEditor").value;
-    await fetch("/api/save_config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project: state.project, glossary: parsedGlossary, rules }),
-    });
-    closeModal("configModal");
-    updateStatusBar("✅ Đã cập nhật glossary.json và rules.md");
+    try {
+      await apiFetch("/api/save_config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project: state.project, glossary: parsedGlossary, rules }),
+      });
+      closeModal("configModal");
+      updateStatusBar("✅ Đã cập nhật glossary.json và rules.md");
+    } catch (err) {
+      alert("Lỗi khi lưu cấu hình: " + err.message);
+    }
   });
 
   // Global Keyboard Navigation & Type-to-Edit
@@ -1620,7 +1891,7 @@
     const tag = document.activeElement.tagName;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
-      saveCsv(false);
+      saveCsv(false).catch(() => {});
       return;
     }
     if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "f" || e.key.toLowerCase() === "h")) {
@@ -1661,6 +1932,7 @@
         }
       }
       pushUndo(changes);
+      recomputeRowOffsets();
       renderVisibleRows();
       syncFormulaBar();
       updateStatusBar();

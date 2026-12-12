@@ -1,7 +1,8 @@
-import re
 import json
 import os
-from typing import Tuple, Dict, List
+import re
+from typing import Dict, List, Tuple
+
 
 class UniversalTextPreprocessor:
     # Các mẫu thẻ/biến phổ biến trên Unity, Unreal, RPG Maker, Ren'Py, Godot
@@ -23,7 +24,8 @@ class UniversalTextPreprocessor:
                 data = json.load(f)
                 custom = data.get("custom_regex", [])
                 if isinstance(custom, list):
-                    patterns = custom + patterns  # Ưu tiên regex riêng của game trước
+                    valid_custom = [p for p in custom if isinstance(p, str) and p.strip()]
+                    patterns = valid_custom + patterns  # Ưu tiên regex riêng của game trước
 
         self.tag_pattern = re.compile('(' + '|'.join(patterns) + ')')
 
@@ -39,3 +41,50 @@ class UniversalTextPreprocessor:
 
         masked_text = self.tag_pattern.sub(_replacer, text.strip())
         return masked_text, mapping
+
+    def strip_tags(self, text: str) -> str:
+        """Loại bỏ toàn bộ thẻ định dạng/biến số theo cấu hình regex thống nhất."""
+        if not isinstance(text, str):
+            text = "" if text is None else str(text)
+        stripped = self.tag_pattern.sub(' ', text)
+        return re.sub(r'\s+', ' ', stripped).strip()
+
+    def has_translatable_text(self, text: str) -> bool:
+        """Kiểm tra dòng có chứa chữ cái thực sự để dịch hay chỉ là tag/số/ký tự đặc biệt."""
+        cleaned = self.strip_tags(text)
+        return any(ch.isalpha() for ch in cleaned)
+
+    def count_words(self, text: str) -> int:
+        """Đếm số từ thực tế sau khi đã bỏ toàn bộ thẻ tag."""
+        cleaned = self.strip_tags(text)
+        return len(cleaned.split()) if cleaned else 0
+
+    def mask_example_pair(self, en_text: str, vi_text: str) -> Tuple[str, str]:
+        """
+        Mask đồng bộ một cặp câu mẫu (EN, VI) theo đúng mapping [T0], [T1]... của EN
+        khi hai phía có cùng tập thẻ tag; nếu lệch thẻ thì giữ nguyên bản gốc để tránh nhiễu.
+        """
+        masked_en, mapping = self.mask_tags(en_text)
+        if not mapping:
+            return masked_en, vi_text.strip()
+
+        en_tags = list(mapping.values())
+        vi_str = vi_text.strip()
+        vi_tags = self.tag_pattern.findall(vi_str)
+        if sorted(en_tags) != sorted(vi_tags):
+            return en_text.strip(), vi_str
+
+        # Ánh xạ từng tag trong VI theo thứ tự token tương ứng từ EN
+        remaining_tokens: Dict[str, List[str]] = {}
+        for token, raw_tag in mapping.items():
+            remaining_tokens.setdefault(raw_tag, []).append(token)
+
+        def _vi_replacer(match):
+            raw_tag = match.group(0)
+            queue = remaining_tokens.get(raw_tag)
+            if queue:
+                return queue.pop(0)
+            return raw_tag
+
+        masked_vi = self.tag_pattern.sub(_vi_replacer, vi_str)
+        return masked_en, masked_vi

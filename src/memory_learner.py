@@ -1,18 +1,27 @@
-import os
-import re
-import json
 import glob
 import hashlib
+import json
+import os
+import re
+import threading
+from typing import Dict, List, Optional, Tuple
 import pandas as pd
-from typing import Dict, List, Tuple, Optional
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 
 class MultiGameMemoryLearner:
-    def __init__(self, global_config_dir: str, game_config_dir: str):
+    _DEFAULT_RULE_STUB_RE = re.compile(r'^#\s*Quy tắc dịch cho dự án:[^\n]*$')
+
+    def __init__(
+        self,
+        global_config_dir: str,
+        game_config_dir: str,
+        pack_config_dir: Optional[str] = None,
+    ):
         self.global_config_dir = global_config_dir
         self.game_config_dir = game_config_dir
+        self.pack_config_dir = pack_config_dir
         self.glossary: Dict[str, str] = {}
         self.rules_text: str = ""
         self.glossary_pattern = None
@@ -23,12 +32,32 @@ class MultiGameMemoryLearner:
         self._vectorizer: Optional[TfidfVectorizer] = None
         self._tfidf_matrix = None
         self._bank_lengths: List[int] = []
+        # Giữ tham chiếu tới memory_bank đã lập chỉ mục: lần gọi sau với đúng đối tượng đó (và cùng độ dài)
+        # sẽ bỏ qua bước băm toàn bộ kho mẫu. Khóa giúp nhiều luồng không fit TF-IDF song song.
+        self._cached_bank: Optional[list] = None
+        self._cached_len: int = -1
+        self._index_lock = threading.Lock()
 
         self.reload_configs()
 
+    def _ordered_config_dirs(self) -> List[str]:
+        """Thứ tự ưu tiên: global -> knowledge_pack (nếu có) -> game_config_dir (thủ công thắng sau cùng)."""
+        dirs: List[str] = []
+        seen = set()
+        for folder in [self.global_config_dir, self.pack_config_dir, self.game_config_dir]:
+            if not folder:
+                continue
+            norm = os.path.abspath(folder)
+            if norm not in seen and os.path.isdir(norm):
+                seen.add(norm)
+                dirs.append(norm)
+        return dirs
+
     def reload_configs(self):
         self.glossary = {}
-        for folder in [self.global_config_dir, self.game_config_dir]:
+        config_dirs = self._ordered_config_dirs()
+
+        for folder in config_dirs:
             for json_file in sorted(glob.glob(os.path.join(folder, "*.json"))):
                 fname = os.path.basename(json_file)
                 # Bỏ qua mọi file gợi ý tự động, chỉ nạp từ điển thủ công (glossary.json)
@@ -40,25 +69,30 @@ class MultiGameMemoryLearner:
                 with open(json_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     if isinstance(data, dict):
-                        self.glossary.update(data)
+                        for k, v in data.items():
+                            k_str = str(k).strip()
+                            v_str = str(v).strip()
+                            if k_str and v_str:
+                                self.glossary[k_str] = v_str
 
         rules_parts = []
-        for folder in [self.global_config_dir, self.game_config_dir]:
+        for folder in config_dirs:
             for rule_file in sorted(
                 glob.glob(os.path.join(folder, "*.md")) +
                 glob.glob(os.path.join(folder, "*.txt"))
             ):
                 with open(rule_file, "r", encoding="utf-8") as f:
                     content = f.read().strip()
-                    if content:
-                        rules_parts.append(content)
+                    if not content or self._DEFAULT_RULE_STUB_RE.match(content):
+                        continue
+                    rules_parts.append(content)
         self.rules_text = "\n\n".join(rules_parts)
 
         self.glossary_lower_map = {k.lower(): (k, v) for k, v in self.glossary.items()}
         if self.glossary:
             sorted_terms = sorted(self.glossary.keys(), key=len, reverse=True)
             escaped = [re.escape(t) for t in sorted_terms]
-            self.glossary_pattern = re.compile(r'\b(' + '|'.join(escaped) + r')\b', re.IGNORECASE)
+            self.glossary_pattern = re.compile(r'(?<!\w)(' + '|'.join(escaped) + r')(?!\w)', re.IGNORECASE)
         else:
             self.glossary_pattern = None
 
@@ -66,7 +100,7 @@ class MultiGameMemoryLearner:
         if not self.glossary_pattern:
             return {}
         matched = {}
-        combined = " ".join(texts)
+        combined = " ".join(str(t) for t in texts if t)
         for match in self.glossary_pattern.finditer(combined):
             k_low = match.group(0).lower()
             if k_low in self.glossary_lower_map:
@@ -76,29 +110,41 @@ class MultiGameMemoryLearner:
 
     def build_memory_bank(self, df: pd.DataFrame, src_col: str, tgt_col: str) -> List[Tuple[str, str, set]]:
         bank = []
-        for _, row in df.iterrows():
-            en = str(row.get(src_col, "")).strip()
-            vi = str(row.get(tgt_col, "")).strip()
-            if en and vi and vi.lower() != "nan":
+        if src_col not in df.columns or tgt_col not in df.columns:
+            return bank
+        for en_raw, vi_raw in zip(df[src_col].tolist(), df[tgt_col].tolist()):
+            en = str(en_raw).strip()
+            vi = str(vi_raw).strip()
+            if en and en.lower() != "nan" and vi and vi.lower() != "nan":
                 tokens = set(re.findall(r'\w+', en.lower()))
                 bank.append((en, vi, tokens))
         return bank
 
     def _ensure_tfidf_index(self, memory_bank: List[Tuple[str, str, set]]):
-        mem_texts = [m[0] for m in memory_bank]
-        bank_hash = hashlib.md5("\n".join(mem_texts).encode("utf-8")).hexdigest()[:12]
-
-        if self._cached_hash == bank_hash and self._tfidf_matrix is not None:
+        # Đường nhanh: cùng đối tượng, cùng độ dài -> không cần băm lại (lưu ý: sửa tại chỗ mà giữ nguyên độ dài sẽ không được phát hiện)
+        if self._cached_bank is memory_bank and self._cached_len == len(memory_bank) and self._tfidf_matrix is not None:
             return
 
-        self._vectorizer = TfidfVectorizer(
-            ngram_range=(1, 2),
-            sublinear_tf=True,
-            lowercase=True
-        )
-        self._tfidf_matrix = self._vectorizer.fit_transform(mem_texts)
-        self._bank_lengths = [max(1, len(t.split())) for t in mem_texts]
-        self._cached_hash = bank_hash
+        with self._index_lock:
+            if self._cached_bank is memory_bank and self._cached_len == len(memory_bank) and self._tfidf_matrix is not None:
+                return
+
+            mem_texts = [m[0] for m in memory_bank]
+            bank_hash = hashlib.md5("\n".join(mem_texts).encode("utf-8")).hexdigest()[:12]
+
+            if not (self._cached_hash == bank_hash and self._tfidf_matrix is not None):
+                vectorizer = TfidfVectorizer(
+                    ngram_range=(1, 2),
+                    sublinear_tf=True,
+                    lowercase=True
+                )
+                self._tfidf_matrix = vectorizer.fit_transform(mem_texts)
+                self._vectorizer = vectorizer
+                self._bank_lengths = [max(1, len(t.split())) for t in mem_texts]
+                self._cached_hash = bank_hash
+
+            self._cached_bank = memory_bank
+            self._cached_len = len(memory_bank)
 
     def retrieve_style_examples(
         self,
@@ -107,25 +153,75 @@ class MultiGameMemoryLearner:
         top_k: int = 12,
         client=None  # Giữ tham số tương thích ngược, không gọi API
     ) -> List[Dict[str, str]]:
-        """Truy xuất Top-K câu mẫu bằng TF-IDF Cosine Similarity + Length Alignment trên CPU."""
-        if not memory_bank:
+        """
+        Truy xuất Top-K câu mẫu bằng TF-IDF Cosine Similarity + Length Alignment trên CPU.
+        Tính điểm cho từng câu trong lô rồi chọn phân bổ đều (round-robin) để các câu UI ngắn
+        không bị câu Lore dài át mất ví dụ tham khảo.
+        """
+        if not memory_bank or not batch_en_texts or top_k <= 0:
+            return []
+
+        unique_queries = list(dict.fromkeys(str(t).strip() for t in batch_en_texts if str(t).strip()))
+        if not unique_queries:
             return []
 
         self._ensure_tfidf_index(memory_bank)
-        query_text = " ".join(batch_en_texts)
-        avg_query_len = max(1.0, sum(len(t.split()) for t in batch_en_texts) / len(batch_en_texts))
+        q_matrix = self._vectorizer.transform(unique_queries)
+        sim_matrix = cosine_similarity(q_matrix, self._tfidf_matrix)
 
-        q_vec = self._vectorizer.transform([query_text])
-        sims = cosine_similarity(q_vec, self._tfidf_matrix).flatten()
+        per_query_ranked: List[List[Tuple[float, int]]] = []
+        best_global_scores: Dict[int, float] = {}
 
-        scored = []
-        for idx, sim in enumerate(sims):
-            if sim <= 0.05:
-                continue
-            mem_len = self._bank_lengths[idx]
-            len_ratio = min(avg_query_len, mem_len) / max(avg_query_len, mem_len)
-            final_score = 0.80 * float(sim) + 0.20 * len_ratio
-            scored.append((final_score, memory_bank[idx][0], memory_bank[idx][1]))
+        for q_idx, q_text in enumerate(unique_queries):
+            q_len = max(1, len(q_text.split()))
+            sims = sim_matrix[q_idx]
+            candidates = []
+            for mem_idx, sim in enumerate(sims):
+                if sim <= 0.05:
+                    continue
+                mem_len = self._bank_lengths[mem_idx]
+                len_ratio = min(q_len, mem_len) / max(q_len, mem_len)
+                score = 0.80 * float(sim) + 0.20 * len_ratio
+                candidates.append((score, mem_idx))
+                if mem_idx not in best_global_scores or score > best_global_scores[mem_idx]:
+                    best_global_scores[mem_idx] = score
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            per_query_ranked.append(candidates)
 
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [{"source": en, "human_translation": vi} for _, en, vi in scored[:top_k]]
+        selected_indices: List[int] = []
+        seen_en = set()
+
+        # Round-robin để mỗi dòng trong batch đều có cơ hội nhận ít nhất 1-2 ví dụ sát nhất
+        depth = 0
+        while len(selected_indices) < top_k:
+            progressed = False
+            for ranked in per_query_ranked:
+                while depth < len(ranked):
+                    _, mem_idx = ranked[depth]
+                    en_val = memory_bank[mem_idx][0]
+                    if en_val not in seen_en:
+                        seen_en.add(en_val)
+                        selected_indices.append(mem_idx)
+                        progressed = True
+                        break
+                    depth += 1
+                if len(selected_indices) >= top_k:
+                    break
+            if not progressed:
+                break
+            depth += 1
+
+        # Bổ sung từ bảng xếp hạng toàn cục nếu chưa đủ top_k
+        if len(selected_indices) < top_k and best_global_scores:
+            for mem_idx, _ in sorted(best_global_scores.items(), key=lambda x: x[1], reverse=True):
+                en_val = memory_bank[mem_idx][0]
+                if en_val not in seen_en:
+                    seen_en.add(en_val)
+                    selected_indices.append(mem_idx)
+                    if len(selected_indices) >= top_k:
+                        break
+
+        return [
+            {"source": memory_bank[idx][0], "human_translation": memory_bank[idx][1]}
+            for idx in selected_indices[:top_k]
+        ]

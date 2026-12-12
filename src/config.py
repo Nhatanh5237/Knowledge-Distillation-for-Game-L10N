@@ -1,23 +1,63 @@
-import os
-import re
 import glob
 import json
+import os
+import re
 import shutil
 from dotenv import load_dotenv
+
+from src.preprocessor import UniversalTextPreprocessor
 
 load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-PRIMARY_MODEL = "gemini-3.5-flash-lite"
-FALLBACK_MODEL = "gemini-3.6-flash"
+PRIMARY_MODEL = os.getenv("PRIMARY_MODEL", "gemini-3.6-flash")
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-3.5-flash-lite")
 
-# Cấu hình chia lô động (Dynamic Token/Word Budgeting)
-MAX_WORDS_PER_BATCH = 450   # Ngưỡng tổng số từ thực tế tối đa trong 1 lô (~600-650 tokens đầu vào)
-MAX_LINES_PER_BATCH = 30    # Số dòng tối đa trong 1 lô (áp dụng khi gặp nhiều dòng UI ngắn)
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+# Cấu hình chia lô động (Dynamic Token/Word Budgeting) - mọi giá trị đều ghi đè được qua .env
+MAX_WORDS_PER_BATCH = _env_int("MAX_WORDS_PER_BATCH", 400)   # Ngưỡng trọng số từ tối đa trong 1 lô (tránh timeout 504 ở các cụm Lore dài)
+MAX_LINES_PER_BATCH = _env_int("MAX_LINES_PER_BATCH", 30)    # Số dòng tối đa trong 1 lô (áp dụng khi gặp nhiều dòng UI ngắn)
+SINGLE_LORE_THRESHOLD = 65  # Dòng từ 65 từ trở lên tự động tách thành lô riêng 1 dòng
 BATCH_SIZE = MAX_LINES_PER_BATCH  # Giữ tương thích ngược nếu module khác gọi tới
-SLEEP_BETWEEN_BATCHES = 2.0
+SLEEP_BETWEEN_BATCHES = _env_float("SLEEP_BETWEEN_BATCHES", 0.0)  # Giữ tương thích; pipeline song song không còn nghỉ cố định giữa các lô
 MAX_HISTORY_FILES = 5       # Số lượng bản lịch sử tối đa giữ lại trong history/ và benchmarks/
+
+# Chạy song song: các lô được gom thành "phân đoạn" liên tục, mỗi phân đoạn dịch tuần tự trong 1 luồng
+# để dòng đầu lô sau vẫn thấy bản dịch của lô trước (ngữ cảnh ctx_before).
+MAX_WORKERS = max(1, _env_int("MAX_WORKERS", 5))             # Số luồng gọi API đồng thời (giảm nếu gặp nhiều lỗi 429)
+SEGMENT_MAX_BATCHES = max(1, _env_int("SEGMENT_MAX_BATCHES", 8))  # Số lô tối đa trong 1 phân đoạn (nhỏ hơn = cân tải tốt hơn)
+CHECKPOINT_EVERY_SECONDS = _env_float("CHECKPOINT_EVERY_SECONDS", 15.0)
+
+# Mức "suy nghĩ" của model khi dịch. Dịch sát nghĩa không cần suy nghĩ sâu -> bật mức thấp để giảm độ trễ.
+# THINKING_LEVEL: minimal | low | medium | high (để trống = dùng mặc định của model)
+# THINKING_BUDGET: số nguyên (vd 0 để tắt, dành cho dòng model dùng ngân sách token); nếu đặt thì ưu tiên hơn THINKING_LEVEL
+# Nếu model từ chối cấu hình này, gemini_core sẽ tự hạ xuống cấu hình khác rồi cuối cùng là mặc định.
+THINKING_LEVEL = os.getenv("THINKING_LEVEL", "minimal").strip().lower()
+THINKING_BUDGET = os.getenv("THINKING_BUDGET", "").strip()
+
+
+def resolve_safe_path(target_path: str, base_dir: str = BASE_DIR) -> str:
+    """Chuẩn hóa đường dẫn và ngăn chặn Path Traversal ra ngoài base_dir."""
+    base_abs = os.path.abspath(base_dir)
+    candidate = target_path if os.path.isabs(target_path) else os.path.join(base_abs, target_path)
+    target_abs = os.path.abspath(candidate)
+    if os.path.commonpath([base_abs, target_abs]) != base_abs:
+        raise ValueError(f"Đường dẫn nằm ngoài phạm vi cho phép: {target_path}")
+    return target_abs
 
 
 class ProjectConfig:
@@ -86,7 +126,8 @@ class ProjectConfig:
         else:
             with open(self.project_meta_path, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
-                default_meta.update(loaded)
+                if isinstance(loaded, dict):
+                    default_meta.update(loaded)
 
         if not os.path.exists(self.glossary_path):
             with open(self.glossary_path, "w", encoding="utf-8") as f:
@@ -101,33 +142,50 @@ class ProjectConfig:
         return default_meta
 
 
+_TAG_WEIGHT_RE = re.compile(r'(<[^>]+>|\{[^}]+\}|\[[^\]]+\]|\\[nrt])')
+
+
 def build_dynamic_batches(
     df,
     target_indices: list,
     src_col: str,
     max_words: int = MAX_WORDS_PER_BATCH,
-    max_lines: int = MAX_LINES_PER_BATCH
+    max_lines: int = MAX_LINES_PER_BATCH,
+    preprocessor: UniversalTextPreprocessor = None,
+    single_lore_threshold: int = SINGLE_LORE_THRESHOLD,
 ) -> list:
     """
-    Gom nhóm các dòng liên tiếp theo ngưỡng tổng số từ và số dòng tối đa.
+    Gom nhóm các dòng liên tiếp theo ngưỡng trọng số từ và số dòng tối đa.
     - Giữ nguyên thứ tự gốc của file CSV để bảo toàn mạch hội thoại.
-    - Đảm bảo tối thiểu mỗi lô có ít nhất 1 dòng (an toàn cho các dòng Lore siêu dài).
+    - Cô lập riêng các đoạn Lore dài (>= single_lore_threshold từ) thành lô 1 dòng để tránh timeout 504.
     """
+    prep = preprocessor or UniversalTextPreprocessor()
     batches = []
     current_batch = []
-    current_words = 0
+    current_weight = 0
 
     for idx in target_indices:
-        clean_text = re.sub(r'(<[^>]+>|\{[^}]+\}|\[[^\]]+\]|\\[nrt])', ' ', str(df.at[idx, src_col]))
-        word_count = max(1, len(clean_text.split()))
+        raw_text = str(df.at[idx, src_col])
+        word_count = max(1, prep.count_words(raw_text))
+        tag_count = len(_TAG_WEIGHT_RE.findall(raw_text))
+        line_weight = word_count + tag_count * 2
 
-        if current_batch and (current_words + word_count > max_words or len(current_batch) >= max_lines):
+        # Cô lập đoạn Lore dài thành lô 1 dòng riêng biệt
+        if word_count >= single_lore_threshold:
+            if current_batch:
+                batches.append(current_batch)
+                current_batch = []
+                current_weight = 0
+            batches.append([idx])
+            continue
+
+        if current_batch and (current_weight + line_weight > max_words or len(current_batch) >= max_lines):
             batches.append(current_batch)
             current_batch = [idx]
-            current_words = word_count
+            current_weight = line_weight
         else:
             current_batch.append(idx)
-            current_words += word_count
+            current_weight += line_weight
 
     if current_batch:
         batches.append(current_batch)
