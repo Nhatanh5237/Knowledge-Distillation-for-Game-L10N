@@ -38,9 +38,11 @@ MAX_HISTORY_FILES = 5       # Số lượng bản lịch sử tối đa giữ l�
 
 # Chạy song song: các lô được gom thành "phân đoạn" liên tục, mỗi phân đoạn dịch tuần tự trong 1 luồng
 # để dòng đầu lô sau vẫn thấy bản dịch của lô trước (ngữ cảnh ctx_before).
-MAX_WORKERS = max(1, _env_int("MAX_WORKERS", 5))             # Số luồng gọi API đồng thời (giảm nếu gặp nhiều lỗi 429)
+MAX_WORKERS = max(1, _env_int("MAX_WORKERS", 3))             # Số luồng gọi API đồng thời (mặc định 3 để hạn chế 429/503)
 SEGMENT_MAX_BATCHES = max(1, _env_int("SEGMENT_MAX_BATCHES", 8))  # Số lô tối đa trong 1 phân đoạn (nhỏ hơn = cân tải tốt hơn)
 CHECKPOINT_EVERY_SECONDS = _env_float("CHECKPOINT_EVERY_SECONDS", 15.0)
+API_MIN_INTERVAL = max(0.0, _env_float("API_MIN_INTERVAL", 0.25))  # Giãn nhịp tối thiểu giữa các call API (giây)
+FALLBACK_COOLDOWN_SECONDS = max(0.0, _env_float("FALLBACK_COOLDOWN_SECONDS", 30.0))  # Thời gian tạm ưu tiên fallback_model sau khi model chính gặp 429/503 liên tiếp
 
 # Mức "suy nghĩ" của model khi dịch. Dịch sát nghĩa không cần suy nghĩ sâu -> bật mức thấp để giảm độ trễ.
 # THINKING_LEVEL: minimal | low | medium | high (để trống = dùng mặc định của model)
@@ -142,9 +144,6 @@ class ProjectConfig:
         return default_meta
 
 
-_TAG_WEIGHT_RE = re.compile(r'(<[^>]+>|\{[^}]+\}|\[[^\]]+\]|\\[nrt])')
-
-
 def build_dynamic_batches(
     df,
     target_indices: list,
@@ -167,7 +166,7 @@ def build_dynamic_batches(
     for idx in target_indices:
         raw_text = str(df.at[idx, src_col])
         word_count = max(1, prep.count_words(raw_text))
-        tag_count = len(_TAG_WEIGHT_RE.findall(raw_text))
+        tag_count = len(prep.tag_pattern.findall(raw_text))
         line_weight = word_count + tag_count * 2
 
         # Cô lập đoạn Lore dài thành lô 1 dòng riêng biệt

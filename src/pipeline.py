@@ -89,7 +89,7 @@ def run_train_pipeline(
     df_done = normalize_dataframe_columns(df_done, proj)
 
     preprocessor = UniversalTextPreprocessor(proj.tags_path)
-    learner = MultiGameMemoryLearner(proj.global_config_dir, proj.input_dir)
+    learner = MultiGameMemoryLearner(proj.global_config_dir, proj.input_dir, preprocessor=preprocessor)
     postprocessor = TextPostprocessor()
     distiller = KnowledgeDistiller(use_ai_style=use_ai_style, preprocessor=preprocessor)
 
@@ -111,6 +111,13 @@ def run_train_pipeline(
         use_ai_style=use_ai_style,
     )
 
+    if use_ai_style and knowledge_pack.get("ai_error"):
+        raise RuntimeError(
+            f"Không thể phân tích style qua Gemini API ({knowledge_pack['ai_error']}). "
+            "Không tạo knowledge_pack mới để tránh ghi đè rules.md hợp lệ trước đó. "
+            "Hãy thử lại sau ít phút hoặc chạy với use_ai_style=False."
+        )
+
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     export_dir = os.path.join(proj.packs_dir, f"knowledge_pack_{ts}")
     os.makedirs(export_dir, exist_ok=True)
@@ -123,21 +130,40 @@ def run_train_pipeline(
     with open(os.path.join(export_dir, "glossary_suggested.json"), "w", encoding="utf-8") as f:
         json.dump(suggested, f, ensure_ascii=False, indent=2)
 
+    rules_path = os.path.join(export_dir, "rules.md")
     rules_md = distiller.render_markdown_rules(proj.project_name, knowledge_pack)
-    with open(os.path.join(export_dir, "rules.md"), "w", encoding="utf-8") as f:
+    with open(rules_path, "w", encoding="utf-8") as f:
         f.write(rules_md)
 
     return {
         "status": "ok",
         "pack_dir": os.path.relpath(export_dir, BASE_DIR),
         "pack_abs_dir": export_dir,
+        "rules_path": rules_path,
         "source_csv": os.path.basename(target_csv),
         "sample_count": len(completed_memory),
+        "learning_stats": knowledge_pack.get("learning_stats", {}),
         "manual_glossary_count": len(knowledge_pack.get("manual_glossary", {})),
         "suggested_glossary": suggested,
         "rules_preview": rules_md,
         "knowledge_pack": knowledge_pack,
     }
+
+
+def _clear_latest_dir(proj: ProjectConfig) -> int:
+    """Xóa các file trong thư mục latest/ (và checkpoint cũ) để dịch mới từ đầu, giữ nguyên history/."""
+    removed = 0
+    if os.path.isdir(proj.latest_dir):
+        for entry in os.listdir(proj.latest_dir):
+            full_p = os.path.join(proj.latest_dir, entry)
+            if os.path.isfile(full_p):
+                os.remove(full_p)
+                removed += 1
+    legacy_ckpt = os.path.join(proj.output_dir, "checkpoint_latest.csv")
+    if os.path.isfile(legacy_ckpt):
+        os.remove(legacy_ckpt)
+        removed += 1
+    return removed
 
 
 def run_translate_pipeline(
@@ -148,6 +174,7 @@ def run_translate_pipeline(
     max_workers: Optional[int] = None,
     reuse_exact_matches: bool = True,
     dedupe_identical_lines: bool = True,
+    reset_latest: bool = False,
 ) -> Dict[str, Any]:
     """
     Chạy quy trình dịch máy theo lô động, song song theo phân đoạn, có checkpoint và khôi phục tag đồng nhất.
@@ -157,6 +184,7 @@ def run_translate_pipeline(
     - reuse_exact_matches: dòng có nguồn trùng khớp tuyệt đối với cặp đã dịch tay trong kho tri thức được điền
       thẳng, không gọi API.
     - dedupe_identical_lines: các dòng nguồn giống hệt nhau chỉ dịch 1 lần rồi chép sang các dòng còn lại.
+    - reset_latest: xóa sạch file trong latest/ (trước khi chọn nguồn) để dịch lại từ đầu từ file nguồn gốc.
     """
     src_col = proj.columns["source"]
     human_col = proj.columns["human"]
@@ -171,10 +199,12 @@ def run_translate_pipeline(
         global_config_dir=proj.global_config_dir,
         game_config_dir=proj.input_dir,
         pack_config_dir=latest_pack_dir,
+        preprocessor=preprocessor,
     )
     postprocessor = TextPostprocessor()
 
     os.makedirs(proj.latest_dir, exist_ok=True)
+    cleared_latest_count = _clear_latest_dir(proj) if (reset_latest and not file_rel_path) else 0
     checkpoint_path = os.path.join(proj.latest_dir, "checkpoint_latest.csv")
     legacy_checkpoint_path = os.path.join(proj.output_dir, "checkpoint_latest.csv")
 
@@ -246,6 +276,7 @@ def run_translate_pipeline(
 
     # Gộp các dòng nguồn giống hệt nhau: chỉ dịch dòng đầu tiên ("leader"), các dòng sau chép kết quả.
     followers: Dict[int, List[int]] = {}
+    leader_of: Dict[int, int] = {}
     leaders = list(target_indices)
     if dedupe_identical_lines and target_indices:
         groups: Dict[str, List[int]] = {}
@@ -253,6 +284,9 @@ def run_translate_pipeline(
             groups.setdefault(str(df.at[idx, src_col]), []).append(idx)
         leaders = [ids[0] for ids in groups.values()]          # giữ thứ tự xuất hiện đầu tiên (tăng dần)
         followers = {ids[0]: ids[1:] for ids in groups.values() if len(ids) > 1}
+        for leader_idx, dup_ids in followers.items():
+            for dup_idx in dup_ids:
+                leader_of[dup_idx] = leader_idx
     duplicate_lines_merged = len(target_indices) - len(leaders)
 
     dynamic_batches = build_dynamic_batches(
@@ -283,6 +317,7 @@ def run_translate_pipeline(
         "current_batch": 0,
         "reused_from_memory": reused_from_memory,
         "duplicate_lines_merged": duplicate_lines_merged,
+        "cleared_latest_count": cleared_latest_count,
         "workers": workers,
     })
 
@@ -325,7 +360,12 @@ def run_translate_pipeline(
         learner._ensure_tfidf_index(memory_bank)
 
         def _ref(i: int) -> str:
-            return overlay.get(i) or str(hum_l[i]).strip() or str(mac_l[i]).strip()
+            if i in overlay:
+                return overlay[i]
+            lid = leader_of.get(i)
+            if lid is not None and lid in overlay:
+                return overlay[lid]
+            return str(hum_l[i]).strip() or str(mac_l[i]).strip()
 
         def translate_one(batch_indices: List[int]) -> Dict[int, Any]:
             with cpu_lock:

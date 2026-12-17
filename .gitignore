@@ -14,6 +14,7 @@ __pycache__/
 .Python
 venv/
 env/
+tests/
 .venv/
 .ipynb_checkpoints/
 */.ipynb_checkpoints/

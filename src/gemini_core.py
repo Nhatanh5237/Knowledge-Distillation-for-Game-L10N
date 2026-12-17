@@ -9,6 +9,8 @@ from google import genai
 from google.genai import types
 from google.genai.errors import APIError
 from src.config import (
+    API_MIN_INTERVAL,
+    FALLBACK_COOLDOWN_SECONDS,
     FALLBACK_MODEL,
     GEMINI_API_KEY,
     PRIMARY_MODEL,
@@ -20,6 +22,8 @@ from src.config import (
 NON_RETRYABLE_CODES = (400, 401, 403, 404)
 # Lỗi xác thực/phân quyền: toàn bộ lần chạy sẽ hỏng, pipeline nên dừng ngay
 AUTH_ERROR_CODES = (401, 403)
+# Lỗi quá tải/giới hạn tốc độ: kích hoạt cooldown tạm chuyển sang fallback_model
+OVERLOAD_CODES = (429, 503)
 
 
 def is_auth_error(exc: BaseException) -> bool:
@@ -29,7 +33,14 @@ def is_auth_error(exc: BaseException) -> bool:
 class GeminiTranslatorCore:
     """Có thể dùng chung 1 instance giữa nhiều luồng (client của SDK và các bộ đếm đều an toàn)."""
 
-    def __init__(self, api_key: str = GEMINI_API_KEY, model: str = PRIMARY_MODEL):
+    def __init__(
+        self,
+        api_key: str = GEMINI_API_KEY,
+        model: str = PRIMARY_MODEL,
+        fallback_model: str = FALLBACK_MODEL,
+        min_call_interval: float = API_MIN_INTERVAL,
+        fallback_cooldown_seconds: float = FALLBACK_COOLDOWN_SECONDS,
+    ):
         if not api_key:
             raise ValueError("Thiếu GEMINI_API_KEY trong file .env!")
         self.client = genai.Client(
@@ -37,11 +48,16 @@ class GeminiTranslatorCore:
             http_options=types.HttpOptions(timeout=120000)
         )
         self.model = model
-        self.fallback_model = FALLBACK_MODEL
+        self.fallback_model = fallback_model
+        self.min_call_interval = max(0.0, float(min_call_interval))
+        self.fallback_cooldown_seconds = max(0.0, float(fallback_cooldown_seconds))
 
         self._lock = threading.Lock()
         self._thinking_cands = self._build_thinking_candidates()
         self._thinking_idx = 0
+        self._next_pace_at = 0.0
+        self._primary_overload_streak = 0
+        self._fallback_until = 0.0
         self._stats = {
             "calls": 0,
             "seconds": 0.0,
@@ -49,6 +65,7 @@ class GeminiTranslatorCore:
             "output_tokens": 0,
             "thought_tokens": 0,
             "retries": 0,
+            "cooldown_switches": 0,
         }
 
     # ------------------------------------------------------------------ thinking
@@ -90,6 +107,48 @@ class GeminiTranslatorCore:
             nxt = self._thinking_cands[self._thinking_idx]
         print(f"⚠️ Model không nhận cấu hình thinking, chuyển sang: {nxt if nxt is not None else 'mặc định của model'}")
         return True
+
+    # ------------------------------------------------------------------ pacing & cooldown
+    def _acquire_pace_slot(self) -> None:
+        """Giãn nhịp nhẹ giữa các request từ nhiều luồng để hạn chế nổ 429 cùng lúc."""
+        if self.min_call_interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            scheduled = max(now, self._next_pace_at)
+            self._next_pace_at = scheduled + self.min_call_interval
+            wait = scheduled - now
+        if wait > 0:
+            time.sleep(wait)
+
+    def _choose_initial_model(self) -> str:
+        with self._lock:
+            if (
+                self.fallback_model
+                and self.fallback_model != self.model
+                and time.monotonic() < self._fallback_until
+            ):
+                return self.fallback_model
+            return self.model
+
+    def _note_overload(self, used_model: str, code: Optional[int]) -> None:
+        if code not in OVERLOAD_CODES or not self.fallback_model or self.fallback_model == self.model:
+            return
+        if used_model != self.model or self.fallback_cooldown_seconds <= 0:
+            return
+        with self._lock:
+            self._primary_overload_streak += 1
+            if self._primary_overload_streak >= 2:
+                now = time.monotonic()
+                if now >= self._fallback_until:
+                    self._stats["cooldown_switches"] += 1
+                self._fallback_until = now + self.fallback_cooldown_seconds
+
+    def _note_success(self, used_model: str) -> None:
+        if used_model == self.model:
+            with self._lock:
+                self._primary_overload_streak = 0
+                self._fallback_until = 0.0
 
     # ------------------------------------------------------------------ thống kê
     def _record(self, seconds: float, usage) -> None:
@@ -142,10 +201,13 @@ class GeminiTranslatorCore:
 
     def _call_with_retry(self, request_builder, max_retries: int = 5):
         delay = 5.0
-        current_model = self.model
+        current_model = self._choose_initial_model()
         for attempt in range(max_retries):
+            self._acquire_pace_slot()
             try:
-                return request_builder(current_model)
+                result = request_builder(current_model)
+                self._note_success(current_model)
+                return result
             except (
                 APIError,
                 httpx.TransportError,   # gồm cả timeout, lỗi kết nối, lỗi giao thức
@@ -155,11 +217,13 @@ class GeminiTranslatorCore:
                 # Không thử lại nếu lỗi do API key hoặc tham số sai (400, 401, 403, 404)
                 if code in NON_RETRYABLE_CODES:
                     raise
+                self._note_overload(current_model, code)
                 if attempt >= max_retries - 1:
                     raise
 
-                if attempt >= 1 and self.fallback_model and current_model != self.fallback_model:
-                    current_model = self.fallback_model
+                if self.fallback_model and current_model != self.fallback_model:
+                    if code in OVERLOAD_CODES or attempt >= 1:
+                        current_model = self.fallback_model
                 err_label = f"HTTP {code}" if code else type(e).__name__
                 wait = self._retry_wait(e, delay)
                 # Ẩn bớt log retry ở 2 lần thử đầu để tập trung hiển thị tiến độ lô; chỉ cảnh báo từ lần 3
@@ -169,6 +233,30 @@ class GeminiTranslatorCore:
                     self._stats["retries"] += 1
                 time.sleep(wait)
                 delay = min(delay * 2, 40)
+
+    def generate_json(
+        self,
+        contents: str,
+        system_instruction: str,
+        temperature: float = 0.1,
+        max_retries: int = 4,
+    ):
+        """Gọi Gemini trả về JSON có retry, pacing và fallback model (dùng cho cả phân tích/benchmark)."""
+        def _req(m: str):
+            t0 = time.perf_counter()
+            res = self.client.models.generate_content(
+                model=m,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=temperature,
+                    response_mime_type="application/json",
+                ),
+            )
+            self._record(time.perf_counter() - t0, getattr(res, "usage_metadata", None))
+            return self._safe_parse_json(res.text)
+
+        return self._call_with_retry(_req, max_retries=max_retries)
 
     # ------------------------------------------------------------------ dịch
     def translate_batch(

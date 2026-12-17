@@ -9,6 +9,8 @@ import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
+from src.preprocessor import UniversalTextPreprocessor
+
 
 class MultiGameMemoryLearner:
     _DEFAULT_RULE_STUB_RE = re.compile(r'^#\s*Quy tắc dịch cho dự án:[^\n]*$')
@@ -18,10 +20,12 @@ class MultiGameMemoryLearner:
         global_config_dir: str,
         game_config_dir: str,
         pack_config_dir: Optional[str] = None,
+        preprocessor: Optional[UniversalTextPreprocessor] = None,
     ):
         self.global_config_dir = global_config_dir
         self.game_config_dir = game_config_dir
         self.pack_config_dir = pack_config_dir
+        self.preprocessor = preprocessor or UniversalTextPreprocessor()
         self.glossary: Dict[str, str] = {}
         self.rules_text: str = ""
         self.glossary_pattern = None
@@ -120,6 +124,11 @@ class MultiGameMemoryLearner:
                 bank.append((en, vi, tokens))
         return bank
 
+    def _clean_for_tfidf(self, text: str) -> str:
+        """Loại bỏ thẻ tag trước khi tính TF-IDF để không bị khớp nhầm theo tên thẻ định dạng."""
+        stripped = self.preprocessor.strip_tags(text)
+        return stripped if stripped else str(text).strip()
+
     def _ensure_tfidf_index(self, memory_bank: List[Tuple[str, str, set]]):
         # Đường nhanh: cùng đối tượng, cùng độ dài -> không cần băm lại (lưu ý: sửa tại chỗ mà giữ nguyên độ dài sẽ không được phát hiện)
         if self._cached_bank is memory_bank and self._cached_len == len(memory_bank) and self._tfidf_matrix is not None:
@@ -129,7 +138,7 @@ class MultiGameMemoryLearner:
             if self._cached_bank is memory_bank and self._cached_len == len(memory_bank) and self._tfidf_matrix is not None:
                 return
 
-            mem_texts = [m[0] for m in memory_bank]
+            mem_texts = [self._clean_for_tfidf(m[0]) for m in memory_bank]
             bank_hash = hashlib.md5("\n".join(mem_texts).encode("utf-8")).hexdigest()[:12]
 
             if not (self._cached_hash == bank_hash and self._tfidf_matrix is not None):
@@ -155,13 +164,16 @@ class MultiGameMemoryLearner:
     ) -> List[Dict[str, str]]:
         """
         Truy xuất Top-K câu mẫu bằng TF-IDF Cosine Similarity + Length Alignment trên CPU.
-        Tính điểm cho từng câu trong lô rồi chọn phân bổ đều (round-robin) để các câu UI ngắn
-        không bị câu Lore dài át mất ví dụ tham khảo.
+        Tính điểm cho từng câu (đã bỏ thẻ tag) trong lô rồi chọn phân bổ đều (round-robin)
+        để các câu UI ngắn không bị câu Lore dài át mất ví dụ tham khảo.
         """
         if not memory_bank or not batch_en_texts or top_k <= 0:
             return []
 
-        unique_queries = list(dict.fromkeys(str(t).strip() for t in batch_en_texts if str(t).strip()))
+        unique_queries = list(dict.fromkeys(
+            self._clean_for_tfidf(t) for t in batch_en_texts if str(t).strip()
+        ))
+        unique_queries = [q for q in unique_queries if q]
         if not unique_queries:
             return []
 
