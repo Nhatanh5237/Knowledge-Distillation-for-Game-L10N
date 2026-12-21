@@ -175,16 +175,19 @@ def run_translate_pipeline(
     reuse_exact_matches: bool = True,
     dedupe_identical_lines: bool = True,
     reset_latest: bool = False,
+    auto_repair_qa: bool = True,
 ) -> Dict[str, Any]:
     """
     Chạy quy trình dịch máy theo lô động, song song theo phân đoạn, có checkpoint và khôi phục tag đồng nhất.
 
     - Các lô liên tiếp được gom thành phân đoạn; mỗi phân đoạn dịch tuần tự trong 1 luồng (dòng đầu lô sau vẫn
       thấy bản dịch của lô trước), các phân đoạn chạy song song.
-    - reuse_exact_matches: dòng có nguồn trùng khớp tuyệt đối với cặp đã dịch tay trong kho tri thức được điền
-      thẳng, không gọi API.
+    - reuse_exact_matches: dòng có nguồn trùng khớp tuyệt đối với cặp đã dịch tay nhất quán trong kho tri thức
+      được điền thẳng, không gọi API.
     - dedupe_identical_lines: các dòng nguồn giống hệt nhau chỉ dịch 1 lần rồi chép sang các dòng còn lại.
     - reset_latest: xóa sạch file trong latest/ (trước khi chọn nguồn) để dịch lại từ đầu từ file nguồn gốc.
+    - auto_repair_qa: tự động gọi 1 lượt hiệu đính có mục tiêu cho các dòng vi phạm QA (sai glossary, sót EN,
+      rớt tag, UI quá dài).
     """
     src_col = proj.columns["source"]
     human_col = proj.columns["human"]
@@ -222,11 +225,15 @@ def run_translate_pipeline(
 
     memory_bank = learner.build_memory_bank(df, src_col, human_col)
     existing_en = {item[0] for item in memory_bank}
+    unchanged_allowed = set()
 
     full_json_files = glob.glob(os.path.join(knowledge_source_dir, "*_knowledge_full.json"))
     if full_json_files:
         with open(full_json_files[0], "r", encoding="utf-8") as f:
             pack_data = json.load(f)
+            for ent in pack_data.get("unchanged_entities_for_review", []):
+                for tok in re.findall(r'[a-zA-Z]{2,}', str(ent)):
+                    unchanged_allowed.add(tok.lower())
             for pair in pack_data.get("golden_few_shot_pairs", []):
                 en = str(pair.get("en", "")).strip()
                 vi = str(pair.get("vi", "")).strip()
@@ -254,17 +261,22 @@ def run_translate_pipeline(
         (df[machine_col].str.strip() == "")
     ].index.tolist()
 
-    # Dùng lại bản dịch tay khớp tuyệt đối: không tốn API call. Chỉ áp dụng cho dòng không có khoảng trắng thừa
-    # hai đầu (kho mẫu đã strip nên chép thẳng sẽ làm mất khoảng trắng đó).
+    # Dùng lại bản dịch tay khớp tuyệt đối (chỉ khi câu đó có đúng 1 nghĩa nhất quán trong kho mẫu).
     reused_from_memory = 0
     if reuse_exact_matches and target_indices:
-        tm_exact: Dict[str, str] = {}
+        tm_variants: Dict[str, set] = {}
+        tm_first: Dict[str, str] = {}
         for en_m, vi_m, _ in memory_bank:
-            tm_exact.setdefault(en_m, vi_m)
+            tm_variants.setdefault(en_m, set()).add(vi_m)
+            tm_first.setdefault(en_m, vi_m)
         remaining = []
         for idx in target_indices:
             en_val = str(df.at[idx, src_col])
-            vi_hit = tm_exact.get(en_val) if en_val == en_val.strip() else None
+            vi_hit = (
+                tm_first.get(en_val)
+                if en_val == en_val.strip() and len(tm_variants.get(en_val, ())) == 1
+                else None
+            )
             if vi_hit:
                 _set_machine(idx, vi_hit)
                 reused_from_memory += 1
@@ -339,6 +351,8 @@ def run_translate_pipeline(
 
     completed = 0
     tag_warnings = 0
+    qa_warnings = 0
+    qa_repaired = 0
     empty_responses = 0
     done_batches = 0
     api_stats: Dict[str, Any] = {}
@@ -354,8 +368,6 @@ def run_translate_pipeline(
         mac_l = df[machine_col].tolist()
         overlay: Dict[int, str] = {}      # idx -> bản dịch mới, để ctx_before thấy kết quả lô trước trong cùng phân đoạn
         stop_evt = threading.Event()
-        # Các lớp tiền/hậu xử lý (preprocessor, postprocessor, TF-IDF) chạy trong khóa này; phần chờ API (vài giây)
-        # nằm ngoài khóa nên vẫn song song. Phần CPU trong khóa chỉ cỡ trăm mili-giây mỗi lô.
         cpu_lock = threading.RLock()
         learner._ensure_tfidf_index(memory_bank)
 
@@ -372,34 +384,42 @@ def run_translate_pipeline(
                 batch_payload = []
                 batch_en_raw = []
                 tag_maps: Dict[str, Dict[str, str]] = {}
+                item_cats: Dict[str, str] = {}
+                masked_sources: Dict[str, str] = {}
+                line_glossaries: Dict[str, Dict[str, str]] = {}
                 for idx in batch_indices:
-                    # Dùng DataFrame index duy nhất để tránh trùng STT trong CSV làm ghi đè kết quả
                     item_key = str(idx)
                     en_raw = str(src_l[idx])
-                    masked_en, t_map = preprocessor.mask_tags(en_raw)
+                    cat = preprocessor.classify_category(en_raw)
+                    masked_en, t_map = preprocessor.mask_tags(en_raw, preserve_semantic=True)
                     tag_maps[item_key] = t_map
+                    item_cats[item_key] = cat
+                    masked_sources[item_key] = masked_en
+                    line_glossaries[item_key] = learner.get_matched_glossary([en_raw])
                     batch_en_raw.append(en_raw)
-                    batch_payload.append({"id": item_key, "text": masked_en})
+                    batch_payload.append({"id": item_key, "cat": cat, "text": masked_en})
 
-                raw_style_examples = learner.retrieve_style_examples(batch_en_raw, memory_bank, top_k=8)
+                raw_style_examples = learner.retrieve_style_examples(batch_en_raw, memory_bank, top_k=5)
                 style_examples = []
                 for ex in raw_style_examples:
-                    m_en, m_vi = preprocessor.mask_example_pair(ex["source"], ex["human_translation"])
+                    m_en, m_vi = preprocessor.mask_example_pair(
+                        ex["source"], ex["human_translation"], preserve_semantic=True
+                    )
                     style_examples.append({"source": m_en, "human_translation": m_vi})
 
                 matched_glossary = learner.get_matched_glossary(batch_en_raw)
 
                 first_idx, last_idx = batch_indices[0], batch_indices[-1]
                 ctx_before = []
-                for i in range(max(0, first_idx - 2), first_idx):
+                for i in range(max(0, first_idx - 3), first_idx):
                     ref_vi = _ref(i)
                     if ref_vi:
-                        m_src, m_ref = preprocessor.mask_example_pair(str(src_l[i]), ref_vi)
+                        m_src, m_ref = preprocessor.mask_example_pair(str(src_l[i]), ref_vi, preserve_semantic=True)
                         ctx_before.append(f"{m_src} => {m_ref}")
 
                 ctx_after = []
                 for i in range(last_idx + 1, min(len(src_l), last_idx + 3)):
-                    m_next, _ = preprocessor.mask_tags(str(src_l[i]))
+                    m_next, _ = preprocessor.mask_tags(str(src_l[i]), preserve_semantic=True)
                     ctx_after.append(m_next)
 
             def _call(items):
@@ -408,30 +428,98 @@ def run_translate_pipeline(
                     style_examples=style_examples,
                     matched_glossary=matched_glossary,
                     rules_text=learner.rules_text,
-                    neighbor_context=ctx_before + ctx_after,
                     project_meta=proj.meta,
+                    previous_translated=ctx_before,
+                    next_sources=ctx_after,
                 )
 
             translated_map = _call(batch_payload)
             missing_items = [it for it in batch_payload if not translated_map.get(it["id"])]
             if missing_items and not stop_evt.is_set():
-                # Chỉ gọi lại đúng các ID bị thiếu/rỗng, 1 lần
                 try:
                     translated_map.update(_call(missing_items))
                 except Exception as e:
                     if is_auth_error(e):
                         raise
 
-            results: Dict[int, Any] = {}
+            # Hậu kiểm QA trên CPU và chạy tối đa 1 lượt sửa có mục tiêu cho các dòng vi phạm
+            draft_state: Dict[int, Tuple[str, bool, List[str], str]] = {}
+            repair_candidates: List[Dict[str, Any]] = []
             with cpu_lock:
                 for idx in batch_indices:
                     item_key = str(idx)
-                    final_vi, missing_tags = postprocessor.unmask_and_repair_checked(
-                        translated_map.get(item_key, ""), tag_maps[item_key]
+                    raw_draft = str(translated_map.get(item_key, "") or "").strip()
+                    final_vi, missing_tags = postprocessor.unmask_and_repair_checked(raw_draft, tag_maps[item_key])
+                    if not final_vi:
+                        continue
+                    final_vi = postprocessor.strip_hallucinated_tags(str(src_l[idx]), final_vi)
+                    final_vi = postprocessor.sanitize_short_ui_period(
+                        str(src_l[idx]), final_vi, item_cats[item_key], preprocessor
                     )
-                    if final_vi:
-                        overlay[idx] = final_vi
-                        results[idx] = (final_vi, bool(missing_tags))
+                    issues = postprocessor.validate_translation(
+                        source_text=str(src_l[idx]),
+                        translated_text=final_vi,
+                        matched_glossary=line_glossaries[item_key],
+                        missing_tags=missing_tags,
+                        category=item_cats[item_key],
+                        preprocessor=preprocessor,
+                        allowed_unchanged=unchanged_allowed,
+                    )
+                    draft_state[idx] = (final_vi, bool(missing_tags), issues, raw_draft)
+                    if issues and auto_repair_qa:
+                        repair_candidates.append({
+                            "id": item_key,
+                            "cat": item_cats[item_key],
+                            "source": masked_sources[item_key],
+                            "draft": raw_draft,
+                            "issues": issues,
+                        })
+
+                # Nếu dòng nào mất toàn bộ hoặc sửa được qua repair_batch
+            repaired_map: Dict[str, str] = {}
+            if repair_candidates and auto_repair_qa and not stop_evt.is_set():
+                try:
+                    repaired_map = core.repair_batch(
+                        repair_items=repair_candidates,
+                        matched_glossary=matched_glossary,
+                        rules_text=learner.rules_text,
+                        project_meta=proj.meta,
+                    )
+                except Exception as e:
+                    if is_auth_error(e):
+                        raise
+
+            results: Dict[int, Any] = {}
+            with cpu_lock:
+                for idx, (final_vi, warn_tag, old_issues, _) in draft_state.items():
+                    item_key = str(idx)
+                    was_repaired = False
+                    if item_key in repaired_map and repaired_map[item_key]:
+                        cand_vi, cand_missing = postprocessor.unmask_and_repair_checked(
+                            repaired_map[item_key], tag_maps[item_key]
+                        )
+                        if cand_vi:
+                            cand_vi = postprocessor.strip_hallucinated_tags(str(src_l[idx]), cand_vi)
+                            cand_vi = postprocessor.sanitize_short_ui_period(
+                                str(src_l[idx]), cand_vi, item_cats[item_key], preprocessor
+                            )
+                            new_issues = postprocessor.validate_translation(
+                                source_text=str(src_l[idx]),
+                                translated_text=cand_vi,
+                                matched_glossary=line_glossaries[item_key],
+                                missing_tags=cand_missing,
+                                category=item_cats[item_key],
+                                preprocessor=preprocessor,
+                                allowed_unchanged=unchanged_allowed,
+                            )
+                            if len(new_issues) < len(old_issues):
+                                final_vi = cand_vi
+                                warn_tag = bool(cand_missing)
+                                old_issues = new_issues
+                                was_repaired = True
+
+                    overlay[idx] = final_vi
+                    results[idx] = (final_vi, warn_tag, len(old_issues) > 0, was_repaired)
             return results
 
         def translate_resilient(batch_indices: List[int]):
@@ -470,18 +558,21 @@ def run_translate_pipeline(
         segments = [dynamic_batches[i:i + seg_size] for i in range(0, len(dynamic_batches), seg_size)]
 
         def apply_item(item) -> None:
-            nonlocal completed, tag_warnings, empty_responses, done_batches
+            nonlocal completed, tag_warnings, qa_warnings, qa_repaired, empty_responses, done_batches
             batch, results, err = item
             done_batches += 1
             batch_filled = 0
             for idx in batch:
                 dup_ids = followers.get(idx, [])
                 if idx in results:
-                    final_vi, warn = results[idx]
+                    final_vi, warn_tag, warn_qa, was_rep = results[idx]
+                    count_grp = 1 + len(dup_ids)
                     for tgt in [idx, *dup_ids]:
                         _set_machine(tgt, final_vi)
-                    batch_filled += 1 + len(dup_ids)
-                    tag_warnings += (1 + len(dup_ids)) if warn else 0
+                    batch_filled += count_grp
+                    tag_warnings += count_grp if warn_tag else 0
+                    qa_warnings += count_grp if warn_qa else 0
+                    qa_repaired += count_grp if was_rep else 0
                 else:
                     empty_responses += 1 + len(dup_ids)
             completed += batch_filled
@@ -493,6 +584,8 @@ def run_translate_pipeline(
                 "total_lines": len(target_indices),
                 "batch_size": len(batch),
                 "tag_warnings": tag_warnings,
+                "qa_warnings": qa_warnings,
+                "qa_repaired": qa_repaired,
                 "empty_responses": empty_responses,
             })
 
@@ -544,6 +637,8 @@ def run_translate_pipeline(
                 "total_batches": len(dynamic_batches),
                 "current_batch": done_batches,
                 "tag_warnings": tag_warnings,
+                "qa_warnings": qa_warnings,
+                "qa_repaired": qa_repaired,
                 "empty_responses": empty_responses,
                 "reused_from_memory": reused_from_memory,
                 "api_stats": api_stats,
@@ -558,8 +653,10 @@ def run_translate_pipeline(
     msg = f"Hoàn tất dịch {completed}/{len(target_indices)} dòng! Đã lưu: {rel_out}"
     if reused_from_memory:
         msg += f" (+{reused_from_memory} dòng dùng lại từ kho dịch tay, không gọi API)"
-    if empty_responses or tag_warnings:
-        msg += f" (Cảnh báo: {tag_warnings} dòng sửa tag, {empty_responses} dòng rỗng để dịch lại)"
+    if qa_repaired:
+        msg += f" (QA tự sửa {qa_repaired} dòng)"
+    if empty_responses or tag_warnings or qa_warnings:
+        msg += f" (Cảnh báo: {tag_warnings} tag, {qa_warnings} QA, {empty_responses} rỗng)"
 
     return {
         "status": "done",
@@ -567,6 +664,8 @@ def run_translate_pipeline(
         "total_lines": len(target_indices),
         "total_batches": len(dynamic_batches),
         "tag_warnings": tag_warnings,
+        "qa_warnings": qa_warnings,
+        "qa_repaired": qa_repaired,
         "empty_responses": empty_responses,
         "reused_from_memory": reused_from_memory,
         "duplicate_lines_merged": duplicate_lines_merged,
@@ -605,6 +704,7 @@ def run_benchmark_pipeline(
         ma_txt = row[mac_col]
         if hu_txt and hu_txt.lower() != "nan" and ma_txt and ma_txt.lower() != "nan":
             sim = round(fuzz.ratio(hu_txt, ma_txt), 2)
+            clean_sim = round(fuzz.ratio(preprocessor.strip_tags(hu_txt), preprocessor.strip_tags(ma_txt)), 2)
             wc = preprocessor.count_words(hu_txt)
             paired_rows.append({
                 "row_index": int(idx),
@@ -612,6 +712,7 @@ def run_benchmark_pipeline(
                 "category": "UI" if wc < 5 else "Lore",
                 "is_exact": hu_txt == ma_txt,
                 "similarity": sim,
+                "clean_similarity": clean_sim,
                 "source": row[src_col],
                 "human": hu_txt,
                 "machine": ma_txt,
@@ -632,6 +733,7 @@ def run_benchmark_pipeline(
     exact_count = int(df_eval["is_exact"].sum())
     exact_rate = round(exact_count / paired_count * 100, 2)
     avg_sim = round(float(df_eval["similarity"].mean()), 2)
+    clean_avg_sim = round(float(df_eval["clean_similarity"].mean()), 2)
 
     ui_df = df_eval[df_eval["category"] == "UI"]
     lore_df = df_eval[df_eval["category"] == "Lore"]
@@ -659,6 +761,7 @@ def run_benchmark_pipeline(
         "exact_count": exact_count,
         "exact_rate": exact_rate,
         "avg_sim": avg_sim,
+        "clean_avg_sim": clean_avg_sim,
         "ui_stats": ui_stats,
         "lore_stats": lore_stats,
     }

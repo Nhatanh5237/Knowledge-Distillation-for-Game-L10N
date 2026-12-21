@@ -31,13 +31,13 @@ class MultiGameMemoryLearner:
         self.glossary_pattern = None
         self.glossary_lower_map = {}
 
-        # Cache TF-IDF Vectorizer trên RAM để truy xuất tức thì (0 API call)
+        # Cache TF-IDF Vectorizer (Word + Char-WB) trên RAM để truy xuất tức thì (0 API call)
         self._cached_hash: Optional[str] = None
         self._vectorizer: Optional[TfidfVectorizer] = None
+        self._char_vectorizer: Optional[TfidfVectorizer] = None
         self._tfidf_matrix = None
+        self._char_matrix = None
         self._bank_lengths: List[int] = []
-        # Giữ tham chiếu tới memory_bank đã lập chỉ mục: lần gọi sau với đúng đối tượng đó (và cùng độ dài)
-        # sẽ bỏ qua bước băm toàn bộ kho mẫu. Khóa giúp nhiều luồng không fit TF-IDF song song.
         self._cached_bank: Optional[list] = None
         self._cached_len: int = -1
         self._index_lock = threading.Lock()
@@ -56,6 +56,23 @@ class MultiGameMemoryLearner:
                 seen.add(norm)
                 dirs.append(norm)
         return dirs
+
+    @staticmethod
+    def _plural_possessive_aliases(term: str) -> List[str]:
+        """Sinh biến thể số nhiều / sở hữu cách cơ bản cho thuật ngữ ASCII (vd Stun Prod -> Stun Prods)."""
+        clean = term.strip()
+        if len(clean) < 3 or not clean.isascii() or not clean[-1].isalpha():
+            return []
+        low = clean.lower()
+        aliases = [f"{low}'s", f"{low}’s"]
+        if low.endswith(("s", "x", "z", "ch", "sh")):
+            aliases.append(f"{low}es")
+        elif len(low) >= 4 and low.endswith("y") and low[-2] not in "aeiou":
+            aliases.append(f"{low[:-1]}ies")
+            aliases.append(f"{low}s")
+        else:
+            aliases.append(f"{low}s")
+        return aliases
 
     def reload_configs(self):
         self.glossary = {}
@@ -94,7 +111,11 @@ class MultiGameMemoryLearner:
 
         self.glossary_lower_map = {k.lower(): (k, v) for k, v in self.glossary.items()}
         if self.glossary:
-            sorted_terms = sorted(self.glossary.keys(), key=len, reverse=True)
+            for orig_en, orig_vi in list(self.glossary.items()):
+                for alias in self._plural_possessive_aliases(orig_en):
+                    self.glossary_lower_map.setdefault(alias, (orig_en, orig_vi))
+
+            sorted_terms = sorted(self.glossary_lower_map.keys(), key=len, reverse=True)
             escaped = [re.escape(t) for t in sorted_terms]
             self.glossary_pattern = re.compile(r'(?<!\w)(' + '|'.join(escaped) + r')(?!\w)', re.IGNORECASE)
         else:
@@ -130,7 +151,6 @@ class MultiGameMemoryLearner:
         return stripped if stripped else str(text).strip()
 
     def _ensure_tfidf_index(self, memory_bank: List[Tuple[str, str, set]]):
-        # Đường nhanh: cùng đối tượng, cùng độ dài -> không cần băm lại (lưu ý: sửa tại chỗ mà giữ nguyên độ dài sẽ không được phát hiện)
         if self._cached_bank is memory_bank and self._cached_len == len(memory_bank) and self._tfidf_matrix is not None:
             return
 
@@ -142,13 +162,21 @@ class MultiGameMemoryLearner:
             bank_hash = hashlib.md5("\n".join(mem_texts).encode("utf-8")).hexdigest()[:12]
 
             if not (self._cached_hash == bank_hash and self._tfidf_matrix is not None):
-                vectorizer = TfidfVectorizer(
+                word_vec = TfidfVectorizer(
                     ngram_range=(1, 2),
                     sublinear_tf=True,
-                    lowercase=True
+                    lowercase=True,
                 )
-                self._tfidf_matrix = vectorizer.fit_transform(mem_texts)
-                self._vectorizer = vectorizer
+                char_vec = TfidfVectorizer(
+                    analyzer="char_wb",
+                    ngram_range=(3, 5),
+                    sublinear_tf=True,
+                    lowercase=True,
+                )
+                self._tfidf_matrix = word_vec.fit_transform(mem_texts)
+                self._char_matrix = char_vec.fit_transform(mem_texts)
+                self._vectorizer = word_vec
+                self._char_vectorizer = char_vec
                 self._bank_lengths = [max(1, len(t.split())) for t in mem_texts]
                 self._cached_hash = bank_hash
 
@@ -159,13 +187,13 @@ class MultiGameMemoryLearner:
         self,
         batch_en_texts: List[str],
         memory_bank: List[Tuple[str, str, set]],
-        top_k: int = 12,
+        top_k: int = 5,
+        min_sim: float = 0.18,
         client=None  # Giữ tham số tương thích ngược, không gọi API
     ) -> List[Dict[str, str]]:
         """
-        Truy xuất Top-K câu mẫu bằng TF-IDF Cosine Similarity + Length Alignment trên CPU.
-        Tính điểm cho từng câu (đã bỏ thẻ tag) trong lô rồi chọn phân bổ đều (round-robin)
-        để các câu UI ngắn không bị câu Lore dài át mất ví dụ tham khảo.
+        Truy xuất tối đa Top-K câu mẫu thực sự liên quan bằng Hybrid TF-IDF (Word 1-2 gram + Char 3-5 gram)
+        kèm ngưỡng min_sim để tránh nhồi mẫu nhiễu khi gặp câu mới hoàn toàn.
         """
         if not memory_bank or not batch_en_texts or top_k <= 0:
             return []
@@ -178,8 +206,11 @@ class MultiGameMemoryLearner:
             return []
 
         self._ensure_tfidf_index(memory_bank)
-        q_matrix = self._vectorizer.transform(unique_queries)
-        sim_matrix = cosine_similarity(q_matrix, self._tfidf_matrix)
+        q_word = self._vectorizer.transform(unique_queries)
+        q_char = self._char_vectorizer.transform(unique_queries)
+        word_sim_mat = cosine_similarity(q_word, self._tfidf_matrix)
+        char_sim_mat = cosine_similarity(q_char, self._char_matrix)
+        sim_matrix = 0.70 * word_sim_mat + 0.30 * char_sim_mat
 
         per_query_ranked: List[List[Tuple[float, int]]] = []
         best_global_scores: Dict[int, float] = {}
@@ -189,11 +220,15 @@ class MultiGameMemoryLearner:
             sims = sim_matrix[q_idx]
             candidates = []
             for mem_idx, sim in enumerate(sims):
-                if sim <= 0.05:
+                sim_val = float(sim)
+                if sim_val < min_sim:
                     continue
                 mem_len = self._bank_lengths[mem_idx]
+                # Tránh kéo các nhãn UI ngắn (vd 'Select Fuel Cell') làm nhiễu câu Lore/Dialogue dài
+                if q_len >= 15 and mem_len <= 5 and sim_val < 0.70:
+                    continue
                 len_ratio = min(q_len, mem_len) / max(q_len, mem_len)
-                score = 0.80 * float(sim) + 0.20 * len_ratio
+                score = 0.80 * sim_val + 0.20 * len_ratio
                 candidates.append((score, mem_idx))
                 if mem_idx not in best_global_scores or score > best_global_scores[mem_idx]:
                     best_global_scores[mem_idx] = score
@@ -203,7 +238,6 @@ class MultiGameMemoryLearner:
         selected_indices: List[int] = []
         seen_en = set()
 
-        # Round-robin để mỗi dòng trong batch đều có cơ hội nhận ít nhất 1-2 ví dụ sát nhất
         depth = 0
         while len(selected_indices) < top_k:
             progressed = False
@@ -223,7 +257,6 @@ class MultiGameMemoryLearner:
                 break
             depth += 1
 
-        # Bổ sung từ bảng xếp hạng toàn cục nếu chưa đủ top_k
         if len(selected_indices) < top_k and best_global_scores:
             for mem_idx, _ in sorted(best_global_scores.items(), key=lambda x: x[1], reverse=True):
                 en_val = memory_bank[mem_idx][0]

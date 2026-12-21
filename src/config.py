@@ -48,7 +48,7 @@ FALLBACK_COOLDOWN_SECONDS = max(0.0, _env_float("FALLBACK_COOLDOWN_SECONDS", 30.
 # THINKING_LEVEL: minimal | low | medium | high (để trống = dùng mặc định của model)
 # THINKING_BUDGET: số nguyên (vd 0 để tắt, dành cho dòng model dùng ngân sách token); nếu đặt thì ưu tiên hơn THINKING_LEVEL
 # Nếu model từ chối cấu hình này, gemini_core sẽ tự hạ xuống cấu hình khác rồi cuối cùng là mặc định.
-THINKING_LEVEL = os.getenv("THINKING_LEVEL", "minimal").strip().lower()
+THINKING_LEVEL = os.getenv("THINKING_LEVEL", "low").strip().lower()
 THINKING_BUDGET = os.getenv("THINKING_BUDGET", "").strip()
 
 

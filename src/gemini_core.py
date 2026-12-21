@@ -265,8 +265,10 @@ class GeminiTranslatorCore:
         style_examples: List[Dict[str, str]],
         matched_glossary: Dict[str, str],
         rules_text: str,
-        neighbor_context: List[str],
-        project_meta: Optional[Dict] = None
+        neighbor_context: Optional[List[str]] = None,
+        project_meta: Optional[Dict] = None,
+        previous_translated: Optional[List[str]] = None,
+        next_sources: Optional[List[str]] = None,
     ) -> Dict[str, str]:
         if not batch_items:
             return {}
@@ -277,20 +279,48 @@ class GeminiTranslatorCore:
         genre_tone = meta.get("genre_and_tone", "Game localization")
         rules_block = rules_text.strip() if rules_text and rules_text.strip() else "Tuân thủ chuẩn xác ngữ nghĩa và văn phong tự nhiên."
 
+        if (
+            len(batch_items) == 1
+            and batch_items[0].get("cat") in {"Lore", "Dialogue"}
+            and len(str(batch_items[0].get("text", "")).split()) >= 45
+        ):
+            return self._translate_single_long_prose(
+                item=batch_items[0],
+                style_examples=style_examples,
+                matched_glossary=matched_glossary,
+                rules_text=rules_block,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                genre_tone=genre_tone,
+                previous_translated=previous_translated,
+                next_sources=next_sources,
+            )
+
+        has_long_prose = any(
+            it.get("cat") in {"Lore", "Dialogue"} and len(str(it.get("text", "")).split()) >= 45
+            for it in batch_items
+        )
+
         sys_prompt = (
-            f"Bạn là hệ thống dịch máy thần kinh (NMT) kết hợp hiệu đính bản địa hóa chuyên nghiệp từ {src_lang} sang {tgt_lang}.\n"
+            f"Bạn là chuyên gia bản địa hóa game cao cấp từ {src_lang} sang {tgt_lang}.\n"
             f"BỐI CẢNH DỰ ÁN: {genre_tone}\n\n"
-            "QUY TRÌNH DỊCH 2 BƯỚC BẮT BUỘC:\n"
-            "1. NỀN TẢNG CHÍNH XÁC: Dịch sát nghĩa, đúng ngữ pháp, giữ nguyên trật tự mệnh đề, "
-            "cách ngắt câu và dấu câu của văn bản gốc. Tuyệt đối KHÔNG tự ý viết lại câu theo hướng văn hoa, "
-            "không đảo ngữ hay thêm từ nối giải thích dư thừa khi bản gốc không có.\n"
-            "2. ĐỒNG BỘ VĂN PHONG & THUẬT NGỮ DỰ ÁN: Dựa trên nền bản dịch chuẩn ở Bước 1, điều chỉnh đại từ nhân xưng, "
-            "sắc thái từ vựng và cách dùng từ cho khớp nhất với 'human_style_examples', 'surrounding_lines' và quy tắc dự án bên dưới.\n\n"
+            "QUY TRÌNH DỊCH 2 BƯỚC NỘI TẠI:\n"
+            "1. ĐỌC HIỂU TOÀN MẠCH ĐOẠN VĂN: Nắm trọn ngữ nghĩa chuyên môn, cấu trúc ngữ cảnh, ý định người nói và sắc thái "
+            "của từng câu/đoạn trước khi dịch; tuyệt đối KHÔNG bỏ sót ý, đảo ngược phủ định hay bịa thêm chi tiết không có trong bản gốc.\n"
+            "2. DIỄN ĐẠT TIẾNG VIỆT SÁNG RÕ & CHỐNG DỊCH THÔ: Viết lại hoàn toàn tự nhiên theo tư duy tiếng Việt bản ngữ, "
+            "ưu tiên cách diễn đạt mượt mà tương đương bản dịch LLM chất lượng cao:\n"
+            "   - Chuyển cụm danh từ ghép dài, cấu trúc bị động hoặc điều kiện kỹ thuật thành mệnh đề tiếng Việt mạch lạc "
+            "(VD: 'below a maximum average temperature of 700K' -> 'sao cho nhiệt độ trung bình không vượt quá 700K'; "
+            "'powered by' -> 'vận hành bằng'; 'hard landing' -> 'hạ cánh mạnh'; 'check alignment' -> 'kiểm tra độ thẳng hàng').\n"
+            "   - Không viết hoa Title Case tràn lan cho các tính từ hoặc cụm mô tả kỹ thuật nằm giữa câu văn xuôi (chỉ viết hoa tiêu đề/tên riêng).\n"
+            "   - Nhất quán thuật ngữ nội đoạn: cùng một khái niệm trong cùng đoạn/tài liệu (như 'reactor cell'/'fuel cell') dùng thống nhất một cách dịch xuyên suốt.\n\n"
             f"QUY TẮC & HƯỚNG DẪN DỰ ÁN:\n{rules_block}\n\n"
             "RÀNG BUỘC KỸ THUẬT:\n"
-            "- TỪ ĐIỂN (GLOSSARY): Bắt buộc áp dụng chính xác 100% các cặp thuật ngữ trong 'glossary'.\n"
-            "- KHỚP MẪU TUYỆT ĐỐI: Nếu câu trong 'items' trùng khớp với 'source' trong 'human_style_examples', dùng nguyên 'human_translation' đó.\n"
-            "- BẢO TOÀN MÃ NGUỒN: Giữ nguyên vẹn vị trí và ký tự của mọi token [T0], [T1]..., không thêm bớt hay dịch nội dung bên trong token.\n"
+            "- TỪ ĐIỂN (GLOSSARY): Nếu có 'glossary', bắt buộc dùng đúng 100% các cặp thuật ngữ đã quy định.\n"
+            "- MẪU THAM KHẢO: Nếu có 'human_style_examples', tham khảo giọng văn (dùng nguyên bản nếu trùng khớp câu gốc); nếu không có hoặc câu mang ý mới, tự do diễn đạt tự nhiên nhất.\n"
+            "- ĐỘ DÀI TỰ NHIÊN: Chất lượng, đúng nghĩa và sự tự nhiên quan trọng hơn độ giãn nở từ; dịch gọn gàng, đúng trọng tâm, không kéo dài hay cắt xén làm sai nghĩa.\n"
+            "- BẢO TOÀN ĐỊNH DẠNG TUYỆT ĐỐI: Giữ nguyên vẹn các token [T0], [T1]... và các thẻ cấu trúc có sẵn (<title>, </title>, <page>, <b>, <i>, \\n); "
+            "TUYỆT ĐỐI KHÔNG tự ý sinh thêm bất kỳ thẻ <...> mới nào (như <i>, <b>, <page>) không có trong bản gốc.\n"
             "- ĐỊNH DẠNG ĐẦU RA: Chỉ trả về DUY NHẤT một JSON object hợp lệ dạng {\"ID\": \"bản dịch\"}, không kèm markdown hay giải thích."
         )
 
@@ -300,17 +330,29 @@ class GeminiTranslatorCore:
             payload["glossary"] = matched_glossary
         if style_examples:
             payload["human_style_examples"] = style_examples
-        if neighbor_context:
+        if previous_translated:
+            payload["previous_translated_lines"] = previous_translated
+        if next_sources:
+            payload["next_source_lines"] = next_sources
+        if neighbor_context and not (previous_translated or next_sources):
             payload["surrounding_lines"] = neighbor_context
         payload["items"] = batch_items
         payload_json = json.dumps(payload, ensure_ascii=False)
 
+        prose_think = None
+        if has_long_prose and THINKING_BUDGET == "" and THINKING_LEVEL in {"minimal", "low"}:
+            try:
+                prose_think = types.ThinkingConfig(thinking_level="MEDIUM")
+            except Exception:
+                prose_think = None
+
         def _req(m: str):
+            use_prose_think = prose_think is not None
             while True:
-                think = self._current_thinking()
+                think = prose_think if use_prose_think else self._current_thinking()
                 cfg_kwargs = dict(
                     system_instruction=sys_prompt,
-                    temperature=0.15,
+                    temperature=0.25,
                     response_mime_type="application/json",
                 )
                 if think is not None:
@@ -323,6 +365,13 @@ class GeminiTranslatorCore:
                         config=types.GenerateContentConfig(**cfg_kwargs),
                     )
                 except APIError as e:
+                    if (
+                        use_prose_think
+                        and getattr(e, "code", None) == 400
+                        and "think" in str(e).lower()
+                    ):
+                        use_prose_think = False
+                        continue
                     # Model không hỗ trợ cấu hình thinking này -> hạ cấp rồi gọi lại ngay, không tính vào số lần retry
                     if (
                         think is not None
@@ -336,6 +385,175 @@ class GeminiTranslatorCore:
                 return self._safe_parse_json(res.text)
 
         raw = self._call_with_retry(_req)
+        if isinstance(raw, list):
+            return {str(x["id"]): str(x["text"]) for x in raw if isinstance(x, dict) and "id" in x and "text" in x}
+        if isinstance(raw, dict):
+            return {str(k): str(v) for k, v in raw.items() if v is not None}
+        return {}
+
+    def _translate_single_long_prose(
+        self,
+        item: Dict,
+        style_examples: List[Dict[str, str]],
+        matched_glossary: Dict[str, str],
+        rules_text: str,
+        src_lang: str,
+        tgt_lang: str,
+        genre_tone: str,
+        previous_translated: Optional[List[str]] = None,
+        next_sources: Optional[List[str]] = None,
+    ) -> Dict[str, str]:
+        """Dịch thuần văn bản (không bọc JSON) cho đoạn Lore/Dialogue dài để đạt độ mượt tương đương Google Dịch Nâng cao."""
+        item_id = str(item["id"])
+        src_raw = str(item.get("text", "")).strip()
+        if not src_raw:
+            return {}
+
+        uses_escaped_nl = ("\\n" in src_raw and "\n" not in src_raw)
+        clean_src = src_raw.replace("\\n", "\n") if uses_escaped_nl else src_raw
+
+        ctx_sections = []
+        if matched_glossary:
+            g_lines = ", ".join(f"{k} = {v}" for k, v in matched_glossary.items())
+            ctx_sections.append(f"TỪ ĐIỂN BẮT BUỘC: {g_lines}")
+        if style_examples:
+            ex_lines = "\n".join(
+                f"- {ex.get('source', '')} => {ex.get('human_translation', '')}"
+                for ex in style_examples[:3]
+            )
+            ctx_sections.append(f"MẪU GIỌNG VĂN THAM KHẢO:\n{ex_lines}")
+        if previous_translated:
+            ctx_sections.append("CÂU TRƯỚC ĐÓ:\n" + "\n".join(previous_translated[-2:]))
+        if next_sources:
+            ctx_sections.append("CÂU TIẾP THEO:\n" + "\n".join(next_sources[:1]))
+        extra_ctx = ("\n\n" + "\n\n".join(ctx_sections)) if ctx_sections else ""
+
+        sys_prompt = (
+            f"Bạn là mô hình dịch thuật ngôn ngữ tự nhiên chuyên nghiệp từ {src_lang} sang {tgt_lang} (Bối cảnh: {genre_tone}).\n"
+            "Hãy đọc toàn bộ đoạn văn trước khi dịch để hiểu đúng ngữ cảnh chuyên môn, cấu trúc kỹ thuật và giọng văn.\n"
+            "NGUYÊN TẮC DỊCH:\n"
+            "1. Hiểu chính xác nghĩa chuyên ngành theo ngữ cảnh toàn bài và giữ nhất quán một thuật ngữ xuyên suốt đoạn "
+            "(ví dụ: trong tài liệu kỹ thuật/lò phản ứng, 'reactor cell'/'fuel cell' là 'buồng phản ứng'/'buồng nhiên liệu', không dịch máy móc thành 'tế bào').\n"
+            "2. Diễn đạt tiếng Việt mượt mà, sáng rõ theo tư duy bản ngữ (tránh dịch thụ động hay cụm danh từ cứng nhắc; chuyển thông số/điều kiện thành mệnh đề tự nhiên; "
+            "chỉ viết hoa Title Case cho tiêu đề hoặc tên riêng, không viết hoa tràn lan giữa câu văn xuôi).\n"
+            "3. Giữ nguyên vẹn các token [T0], [T1]... và các thẻ cấu trúc có sẵn (<title>, </title>, <page>, <b>, <i>, dấu xuống dòng); "
+            "TUYỆT ĐỐI KHÔNG tự ý thêm bất kỳ thẻ <...> nào không có trong bản gốc.\n"
+            "4. Chỉ trả về DUY NHẤT văn bản tiếng Việt đã dịch, không bọc JSON, không markdown block, không giải thích.\n\n"
+            f"HƯỚNG DẪN VĂN PHONG DỰ ÁN:\n{rules_text}{extra_ctx}"
+        )
+
+        prose_think = None
+        if THINKING_BUDGET == "" and THINKING_LEVEL in {"minimal", "low"}:
+            try:
+                prose_think = types.ThinkingConfig(thinking_level="MEDIUM")
+            except Exception:
+                prose_think = None
+
+        def _req(m: str):
+            use_prose_think = prose_think is not None
+            while True:
+                think = prose_think if use_prose_think else self._current_thinking()
+                cfg_kwargs = dict(
+                    system_instruction=sys_prompt,
+                    temperature=0.2,
+                    response_mime_type="text/plain",
+                )
+                if think is not None:
+                    cfg_kwargs["thinking_config"] = think
+                t0 = time.perf_counter()
+                try:
+                    res = self.client.models.generate_content(
+                        model=m,
+                        contents=clean_src,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                except APIError as e:
+                    if use_prose_think and getattr(e, "code", None) == 400 and "think" in str(e).lower():
+                        use_prose_think = False
+                        continue
+                    if (
+                        think is not None
+                        and getattr(e, "code", None) == 400
+                        and "think" in str(e).lower()
+                        and self._drop_thinking(think)
+                    ):
+                        continue
+                    raise
+                self._record(time.perf_counter() - t0, getattr(res, "usage_metadata", None))
+                return (res.text or "").strip()
+
+        translated = self._call_with_retry(_req)
+        if translated.startswith("```"):
+            translated = re.sub(r'^```[a-zA-Z0-9_-]*\s*', '', translated)
+            translated = re.sub(r'\s*```$', '', translated).strip()
+        if uses_escaped_nl:
+            translated = translated.replace("\r\n", "\n").replace("\n", "\\n")
+        return {item_id: translated} if translated else {}
+
+    def repair_batch(
+        self,
+        repair_items: List[Dict],
+        matched_glossary: Dict[str, str],
+        rules_text: str,
+        project_meta: Optional[Dict] = None,
+    ) -> Dict[str, str]:
+        """Hiệu đính lại các dòng bị gắn cờ lỗi QA (sai glossary, sót tiếng Anh, rớt tag, UI dài dòng)."""
+        if not repair_items:
+            return {}
+
+        meta = project_meta or {}
+        src_lang = meta.get("source_lang", "English")
+        tgt_lang = meta.get("target_lang", "Vietnamese")
+        rules_block = rules_text.strip() if rules_text and rules_text.strip() else ""
+
+        sys_prompt = (
+            f"Bạn là chuyên gia hiệu đính bản địa hóa game {src_lang} → {tgt_lang}.\n"
+            "Các câu dưới đây đã có bản dịch nháp ('draft') nhưng bị phát hiện lỗi cụ thể trong 'issues'.\n"
+            "NHIỆM VỤ: Sửa triệt để các lỗi trong 'issues' để tạo bản dịch tự nhiên, chuẩn xác và súc tích:\n"
+            "- Nếu thiếu glossary -> bắt buộc dùng đúng cặp thuật ngữ trong 'glossary'.\n"
+            "- Nếu sót tiếng Anh -> dịch sang tiếng Việt tự nhiên (trừ tên riêng/thuật ngữ được phép giữ).\n"
+            "- Nếu UI quá dài -> rút gọn súc tích, vừa khung hiển thị, không thêm dấu chấm cuối nhãn UI.\n"
+            "- Bảo toàn tuyệt đối mọi token [T0], [T1]... và thẻ cấu trúc (<title>, <page>, <b>, <i>, \\n) đúng theo 'source'; "
+            "xóa sạch mọi thẻ <...> dư thừa không có trong 'source'.\n"
+            "Chỉ trả về DUY NHẤT JSON object {\"ID\": \"bản dịch đã sửa\"}."
+        )
+        if rules_block:
+            sys_prompt += f"\n\nQUY TẮC DỰ ÁN:\n{rules_block}"
+
+        payload: Dict = {"items_to_repair": repair_items}
+        if matched_glossary:
+            payload["glossary"] = matched_glossary
+
+        def _req(m: str):
+            while True:
+                think = self._current_thinking()
+                cfg_kwargs = dict(
+                    system_instruction=sys_prompt,
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                )
+                if think is not None:
+                    cfg_kwargs["thinking_config"] = think
+                t0 = time.perf_counter()
+                try:
+                    res = self.client.models.generate_content(
+                        model=m,
+                        contents=json.dumps(payload, ensure_ascii=False),
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                except APIError as e:
+                    if (
+                        think is not None
+                        and getattr(e, "code", None) == 400
+                        and "think" in str(e).lower()
+                        and self._drop_thinking(think)
+                    ):
+                        continue
+                    raise
+                self._record(time.perf_counter() - t0, getattr(res, "usage_metadata", None))
+                return self._safe_parse_json(res.text)
+
+        raw = self._call_with_retry(_req, max_retries=3)
         if isinstance(raw, list):
             return {str(x["id"]): str(x["text"]) for x in raw if isinstance(x, dict) and "id" in x and "text" in x}
         if isinstance(raw, dict):

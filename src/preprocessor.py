@@ -17,6 +17,11 @@ class UniversalTextPreprocessor:
         r'\n'                                # Xuống dòng thực tế
     ]
 
+    _SEMANTIC_STRUCTURAL_RE = re.compile(
+        r'^(?:\\n|\\r|\\t|\n|<title>|</title>|<page>|</page>|<b>|</b>|<i>|</i>|<br\s*/?>)$',
+        re.IGNORECASE,
+    )
+
     def __init__(self, tags_config_path: str = None):
         patterns = list(self.DEFAULT_PATTERNS)
         if tags_config_path and os.path.exists(tags_config_path):
@@ -29,14 +34,17 @@ class UniversalTextPreprocessor:
 
         self.tag_pattern = re.compile('(' + '|'.join(patterns) + ')')
 
-    def mask_tags(self, text: str) -> Tuple[str, Dict[str, str]]:
+    def mask_tags(self, text: str, preserve_semantic: bool = False) -> Tuple[str, Dict[str, str]]:
         if not isinstance(text, str):
             text = "" if text is None else str(text)
         mapping: Dict[str, str] = {}
 
         def _replacer(match):
+            raw_tag = match.group(0)
+            if preserve_semantic and self._SEMANTIC_STRUCTURAL_RE.match(raw_tag):
+                return raw_tag
             token = f"[T{len(mapping)}]"
-            mapping[token] = match.group(0)
+            mapping[token] = raw_tag
             return token
 
         masked_text = self.tag_pattern.sub(_replacer, text.strip())
@@ -59,19 +67,42 @@ class UniversalTextPreprocessor:
         cleaned = self.strip_tags(text)
         return len(cleaned.split()) if cleaned else 0
 
-    def mask_example_pair(self, en_text: str, vi_text: str) -> Tuple[str, str]:
+    def classify_category(self, raw_text: str) -> str:
+        """Phân loại nhanh thể loại văn bản (UI | Item/Skill | Dialogue | Lore) trên CPU."""
+        raw_str = "" if raw_text is None else str(raw_text)
+        cleaned = self.strip_tags(raw_str)
+        wc = len(cleaned.split()) if cleaned else 0
+        if wc <= 4:
+            return "UI"
+        if '"' in raw_str or "“" in raw_str or cleaned.endswith("?") or cleaned.endswith("!"):
+            return "Dialogue"
+        if wc >= 22 or "\\n" in raw_str or "\n" in raw_str:
+            return "Lore"
+        return "Item/Skill"
+
+    def mask_example_pair(
+        self,
+        en_text: str,
+        vi_text: str,
+        preserve_semantic: bool = False,
+    ) -> Tuple[str, str]:
         """
         Mask đồng bộ một cặp câu mẫu (EN, VI) theo đúng mapping [T0], [T1]... của EN
-        khi hai phía có cùng tập thẻ tag; nếu lệch thẻ thì giữ nguyên bản gốc để tránh nhiễu.
+        khi hai phía có cùng tập thẻ tag cần mask; nếu lệch thẻ thì giữ nguyên bản gốc để tránh nhiễu.
         """
-        masked_en, mapping = self.mask_tags(en_text)
+        masked_en, mapping = self.mask_tags(en_text, preserve_semantic=preserve_semantic)
         if not mapping:
             return masked_en, vi_text.strip()
 
-        en_tags = list(mapping.values())
+        en_tags = sorted(mapping.values())
         vi_str = vi_text.strip()
-        vi_tags = self.tag_pattern.findall(vi_str)
-        if sorted(en_tags) != sorted(vi_tags):
+        vi_tags_all = self.tag_pattern.findall(vi_str)
+        vi_tags = (
+            sorted(t for t in vi_tags_all if not self._SEMANTIC_STRUCTURAL_RE.match(t))
+            if preserve_semantic
+            else sorted(vi_tags_all)
+        )
+        if en_tags != vi_tags:
             return en_text.strip(), vi_str
 
         # Ánh xạ từng tag trong VI theo thứ tự token tương ứng từ EN
@@ -81,6 +112,8 @@ class UniversalTextPreprocessor:
 
         def _vi_replacer(match):
             raw_tag = match.group(0)
+            if preserve_semantic and self._SEMANTIC_STRUCTURAL_RE.match(raw_tag):
+                return raw_tag
             queue = remaining_tokens.get(raw_tag)
             if queue:
                 return queue.pop(0)

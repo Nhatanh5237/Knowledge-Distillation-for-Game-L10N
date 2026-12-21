@@ -782,8 +782,8 @@ class KnowledgeDistiller:
             "3. KHÔNG LẶP LẠI Ý: Không lặp lại các quy tắc đã có trong already_covered_global_rules. Mỗi quy tắc chỉ xuất hiện ở MỘT mục phù hợp nhất "
             "(không viết lại cùng một ý ở cả lexicon_and_register, evidence_based_rules và anti_patterns). Không biến tên địa danh/vật phẩm đơn lẻ "
             "thành một rule trong evidence_based_rules (hãy đưa chúng vào verified_glossary_suggestions).\n"
-            "4. BÁM SÁT ĐỘ GIÃN NỞ TỪ: Tận dụng granular_statistics (length_expansion_ratio, sentence_split_ratio) để quy định rõ ràng độ gọn cho UI "
-            "và nhịp câu cho Hội thoại/Lore.\n\n"
+            "4. ĐỘ GIÃN NỞ TỪ LINH HOẠT: Coi các chỉ số length_expansion_ratio trong granular_statistics là ngưỡng tham khảo trên thay vì mục tiêu bắt buộc; "
+            "ưu tiên bản dịch cô đọng, tự nhiên và đặt chất lượng dịch lên trên độ giãn nở từ (tuyệt đối không kéo dài câu không cần thiết).\n\n"
             "Trả về DUY NHẤT một JSON object gồm 5 trường:\n"
             "1. verified_glossary_suggestions: object {EN: VI}, tối đa 45 mục quan trọng xuất hiện lặp lại trong sample_pairs "
             "(ưu tiên các từ/cụm trong recurring_common_phrases và statistical_candidates_to_verify, xuất hiện >= 3 dòng, không lặp existing_glossary_keys).\n"
@@ -988,7 +988,10 @@ class KnowledgeDistiller:
             "Dialogue": "Dialogue",
             "Lore_and_Narrative": "Lore & Narrative"
         }
-        budget_lines = []
+        budget_lines = [
+            "- **Nguyên tắc ưu tiên:** Chất lượng, độ chính xác và sự tự nhiên quan trọng hơn độ giãn nở từ. "
+            "Không ép kéo dài câu để đạt tỷ lệ giãn nở trung bình; nếu bản dịch ngắn hơn vẫn đầy đủ nghĩa và tự nhiên thì luôn ưu tiên phương án gọn hơn."
+        ]
         for key, label in cat_labels.items():
             st = by_cat.get(key)
             if not isinstance(st, dict) or not st.get("total_lines"):
@@ -997,11 +1000,11 @@ class KnowledgeDistiller:
             avg_en = st.get("avg_en_words", 0)
             avg_vi = st.get("avg_vi_words", 0)
             split_r = st.get("sentence_split_ratio", 1.0)
-            extra = " (giữ ngắn gọn, tránh tràn UI)" if key == "UI_and_Labels" else ""
+            extra = " (ưu tiên ngắn gọn, tránh tràn khung UI)" if key == "UI_and_Labels" else ""
             budget_lines.append(
-                f"- **{label}:** giãn nở ~{exp}x (TB {avg_en} → {avg_vi} từ; tách câu {split_r}x){extra}."
+                f"- **{label}:** giữ gọn tự nhiên, tránh vượt quá mức tham khảo ~{exp}x (TB {avg_en} → {avg_vi} từ; tách câu {split_r}x){extra}."
             )
-        if budget_lines:
+        if len(budget_lines) > 1:
             lines.extend(["## 2. LENGTH & RHYTHM BUDGET", "", *budget_lines, ""])
 
         cat_style = knowledge_pack.get("style_by_category", {})
