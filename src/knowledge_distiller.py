@@ -256,7 +256,7 @@ class KnowledgeDistiller:
 
     @staticmethod
     def _is_code_like_term(term: str) -> bool:
-        """Nhận diện mã hiệu viết hoa toàn bộ, ký hiệu viết tắt có dấu chấm hoặc chứa chữ số (vd ARAR, A.V.A., Type-84)."""
+        """Nhận diện mã hiệu viết hoa toàn bộ, ký hiệu viết tắt có dấu chấm hoặc chứa chữ số (vd mã đơn vị, ký hiệu kỹ thuật)."""
         clean = term.strip()
         if len(clean) <= 2:
             return True
@@ -340,7 +340,7 @@ class KnowledgeDistiller:
         """
         Lọc glossary:
         - Chỉ giữ thuật ngữ xuất hiện >= min_line_freq dòng nguồn khác nhau.
-        - Bỏ cặp EN == VI nếu là mã viết hoa/ký hiệu (ARAR, A.V.A.) hoặc khi không bật chế độ chọn lọc.
+        - Bỏ cặp EN == VI nếu là mã viết hoa/ký hiệu kỹ thuật hoặc khi không bật chế độ chọn lọc.
         """
         if not isinstance(raw_suggestions, dict) or not raw_suggestions:
             return {}
@@ -691,6 +691,107 @@ class KnowledgeDistiller:
             "top_pronouns_frequency": top_pronouns
         }
 
+    def _extract_capitalization_profile(self, memory_bank: List[Tuple[str, str, set]]) -> Dict:
+        """
+        Tự động học thói quen định dạng & viết hoa đặc thù của chính dự án đang train:
+        - Kiểu xuống dòng chủ đạo (escaped \\n vs raw newline) & tỷ lệ khớp chính xác số lượng \\n.
+        - Tỷ lệ phản chiếu Title Case trong thẻ <title>...</title>.
+        - Các cụm danh từ / thuật ngữ viết hoa giữa câu thường gặp trong dự án kèm cách dịch phổ biến nhất.
+        """
+        vi_connectors = {
+            "của", "và", "về", "cho", "trong", "với", "từ", "ở", "tại", "đến", "là", "một",
+            "các", "những", "như", "hay", "hoặc", "để", "khi", "nếu", "theo", "qua", "bằng",
+            "trên", "dưới", "sau", "trước", "vì", "do", "nên", "mà", "ml", "mg", "cm", "mm", "km", "kg", "nm",
+        }
+        escaped_count = 0
+        raw_nl_count = 0
+        multiline_total = 0
+        multiline_exact = 0
+
+        strict_en_titles = 0
+        vi_title_case_ok = 0
+
+        mid_cap_lines: Dict[str, set] = {}
+        mid_cap_examples: Dict[str, str] = {}
+        sentence_starts_to_skip = {
+            "the", "a", "an", "this", "that", "these", "those", "it", "he", "she", "they", "we", "you", "i",
+            "if", "when", "while", "after", "before", "in", "on", "at", "for", "from", "to", "by", "with",
+            "no", "yes", "all", "always", "never", "please", "warning", "note", "error", "status",
+        }
+
+        for line_idx, (en, vi, _) in enumerate(memory_bank):
+            en_s = "" if en is None else str(en)
+            vi_s = "" if vi is None else str(vi)
+            if "\\n" in en_s:
+                escaped_count += 1
+            if "\n" in en_s:
+                raw_nl_count += 1
+            src_nl = en_s.count("\\n") + en_s.count("\n")
+            tgt_nl = vi_s.count("\\n") + vi_s.count("\n")
+            if src_nl > 0:
+                multiline_total += 1
+                if src_nl == tgt_nl:
+                    multiline_exact += 1
+
+            en_titles = re.findall(r'<title>(.*?)</title>', en_s, flags=re.IGNORECASE | re.DOTALL)
+            vi_titles = re.findall(r'<title>(.*?)</title>', vi_s, flags=re.IGNORECASE | re.DOTALL)
+            if en_titles and len(en_titles) == len(vi_titles):
+                for st_raw, tt_raw in zip(en_titles, vi_titles):
+                    st_words = re.findall(r"[A-Za-zÀ-ỹ0-9'-]+", self._clean_text(st_raw))
+                    long_en = [w for w in st_words if sum(c.isalpha() for c in w) >= 4]
+                    if len(long_en) >= 2 and all(w[0].isupper() for w in long_en):
+                        strict_en_titles += 1
+                        tt_words = re.findall(r"[A-Za-zÀ-ỹ]+", self._clean_text(tt_raw))
+                        non_conn = [w for w in tt_words if w.lower() not in vi_connectors]
+                        streak, max_streak = 0, 0
+                        for w in non_conn:
+                            if w[0].islower():
+                                streak += 1
+                                max_streak = max(max_streak, streak)
+                            else:
+                                streak = 0
+                        if not (max_streak >= 3 or (len(non_conn) >= 3 and max_streak >= 2 and non_conn[1][0].islower())):
+                            vi_title_case_ok += 1
+
+            # Trích cụm danh từ viết hoa nằm giữa câu (tách dòng trước để không ghép nhầm từ qua ranh giới \n)
+            body_raw = re.sub(r'<title>.*?</title>', ' ', en_s, flags=re.IGNORECASE | re.DOTALL)
+            for line_part in re.split(r'(?:\\n|\n)+', body_raw):
+                clean_part = self._clean_text(line_part)
+                for sent in re.split(r'(?<=[.!?])\s+', clean_part):
+                    words = sent.strip().split()
+                    if len(words) < 3:
+                        continue
+                    for m in re.finditer(r'(?<=[a-z,;:\"\'\(\s])\b([A-Z][a-z]{2,}(?:\s+(?:of\s+|the\s+)?[A-Z][a-z]{2,}){0,2})\b', sent[len(words[0]):]):
+                        term = m.group(1).strip()
+                        low = term.lower()
+                        if low in sentence_starts_to_skip or low in self.common_en_stop_words or self._is_code_like_term(term):
+                            continue
+                        mid_cap_lines.setdefault(term, set()).add(line_idx)
+                        if term not in mid_cap_examples:
+                            mid_cap_examples[term] = self._truncate_example(self._clean_text(vi_s), max_chars=90)
+
+        newline_style = "escaped" if escaped_count >= raw_nl_count and escaped_count > 0 else ("raw" if raw_nl_count > 0 else "none")
+        exact_nl_ratio = round(multiline_exact / multiline_total, 3) if multiline_total else 1.0
+        title_case_ratio = round(vi_title_case_ok / strict_en_titles, 3) if strict_en_titles else 1.0
+
+        frequent_mid_caps = [
+            {"term": t, "lines": len(lines), "sample_vi": mid_cap_examples.get(t, "")}
+            for t, lines in sorted(mid_cap_lines.items(), key=lambda x: (len(x[1]), len(x[0].split())), reverse=True)
+            if len(lines) >= 2
+        ][:12]
+
+        return {
+            "newline_style": newline_style,
+            "multiline_pairs": multiline_total,
+            "exact_newline_ratio": exact_nl_ratio,
+            "strict_newline_count": True if multiline_total < 3 else (exact_nl_ratio >= 0.85),
+            "strict_en_titles": strict_en_titles,
+            "vi_title_case_ok": vi_title_case_ok,
+            "title_case_ratio": title_case_ratio,
+            "strict_title_case": True if strict_en_titles < 3 else (title_case_ratio >= 0.60),
+            "mid_sentence_capitalized_terms": frequent_mid_caps,
+        }
+
     def _validate_pronoun_claim(
         self,
         claim_text: str,
@@ -751,6 +852,7 @@ class KnowledgeDistiller:
         common_candidates: Optional[List[Dict[str, int]]] = None,
         unchanged_entities: Optional[List[str]] = None,
         granular_stats: Optional[Dict] = None,
+        cap_profile: Optional[Dict] = None,
         max_samples: int = 260
     ) -> Tuple[Dict[str, str], Dict, Dict, List[Dict], List[str], bool]:
         """Trả về (glossary_dict, deep_profile, cat_style, evidence_rules, anti_patterns, from_llm)."""
@@ -789,16 +891,15 @@ class KnowledgeDistiller:
             "(ưu tiên các từ/cụm trong recurring_common_phrases và statistical_candidates_to_verify, xuất hiện >= 3 dòng, không lặp existing_glossary_keys).\n"
             "   BAO GỒM CẢ 2 NHÓM SAU:\n"
             "   - (a) Thuật ngữ đặc thù của game (vũ khí, kỹ năng, vật phẩm, cơ chế, chỉ số, tổ chức, địa danh) đã được dịch sang tiếng Việt.\n"
-            "   - (b) Từ/cụm danh từ thông dụng không phải tên riêng nhưng được lặp lại nhiều lần với một cách dịch cố định trong dự án "
-            "(VD: 'bamboo' -> 'cây tre' thay vì 'cây trúc', 'identification card' -> 'thẻ ID' thay vì 'thẻ căn cước').\n"
-            "   QUY TẮC CHỌN LỌC EN == VI: TUYỆT ĐỐI KHÔNG đưa mã hiệu viết hoa (như ARAR, EULR, LSTR, A.V.A.) hay tên nhân vật/địa danh thuần túy "
-            "(như Elster, Sierpinski, Adler, hoặc danh sách unchanged_proper_nouns_context) vào verified_glossary_suggestions dưới dạng giữ nguyên; "
-            "hãy tóm tắt chúng vào lexicon_and_register. Chỉ giữ EN == VI khi đó là từ tiếng Anh có nghĩa từ điển thông dụng nhưng game cố tình giữ nguyên "
-            "và AI rất dễ dịch nhầm sang tiếng Việt (VD: 'Hunter': 'Hunter', 'Save': 'Save').\n"
+            "   - (b) Từ/cụm danh từ thông dụng nhưng được lặp lại nhiều lần với một cách dịch cố định đặc thù trong chính dự án này.\n"
+            "   QUY TẮC CHỌN LỌC EN == VI: TUYỆT ĐỐI KHÔNG đưa mã hiệu viết hoa toàn bộ/có chữ số/dấu chấm hay tên nhân vật/địa danh thuần túy "
+            "(trong danh sách unchanged_proper_nouns_context) vào verified_glossary_suggestions dưới dạng giữ nguyên; "
+            "hãy tóm tắt chúng vào lexicon_and_register. Chỉ giữ EN == VI khi đó là từ tiếng Anh có nghĩa từ điển thông dụng nhưng dự án cố tình giữ nguyên "
+            "và mô hình dịch rất dễ dịch nhầm sang tiếng Việt.\n"
             "2. deep_stylistic_profile: object gồm 4 trường viết gọn, dạng chỉ thị hành động:\n"
-            "   - tone_and_mood: Quy định sắc thái từ vựng (VD: ưu tiên từ Hán-Việt trang nghiêm cho khái niệm cốt truyện, tránh từ khẩu ngữ hiện đại).\n"
+            "   - tone_and_mood: Quy định sắc thái từ vựng dựa trên sample_pairs (VD: Hán-Việt trang nghiêm cho lore hay bình dân gần gũi cho hội thoại).\n"
             "   - pronoun_matrix: Quy định cặp đại từ nhân xưng cụ thể theo từng kiểu đối thoại quan sát được trong sample_pairs và top_pronouns_frequency.\n"
-            "   - lexicon_and_register: Quy tắc chọn lớp từ (liệt kê rõ các mã hiệu/tên riêng cần giữ nguyên và khi nào Việt hóa).\n"
+            "   - lexicon_and_register: Quy tắc chọn lớp từ (liệt kê các mã hiệu/tên riêng cần giữ nguyên của chính dự án, quy tắc viết hoa danh từ/vật phẩm giữa câu; nhấn mạnh CHỈ dùng Title Case cho `<title>` ở những câu tiêu đề gốc viết hoa Title Case, còn tiêu đề gốc viết kiểu câu thường Sentence Case thì giữ kiểu câu thường không viết hoa tràn lan).\n"
             "   - syntax_and_rhythm: Quy tắc cấu trúc câu, giữ/ngắt mệnh đề và nhịp giãn nở từ.\n"
             "3. style_by_category: object gồm 4 khóa, mỗi giá trị là 1-2 MỆNH LỆNH DỊCH CỤ THỂ cho thể loại đó (trả về chuỗi rỗng nếu thiếu mẫu):\n"
             "   - UI_and_Labels: Quy tắc viết hoa, dùng danh từ/động từ mệnh lệnh, giữ gọn theo độ giãn nở thực tế.\n"
@@ -821,6 +922,7 @@ class KnowledgeDistiller:
             "recurring_common_phrases": common_candidates or [],
             "unchanged_proper_nouns_context": unchanged_entities or [],
             "granular_statistics": granular_stats or {},
+            "capitalization_profile": cap_profile or {},
             "sample_pairs": sample_pairs,
         }
         if self.global_rules_text:
@@ -976,6 +1078,26 @@ class KnowledgeDistiller:
             value = str(deep_profile.get(key, "")).strip()
             if value:
                 profile_lines.append(f"- **{label}:** {value}")
+        cap_profile = knowledge_pack.get("capitalization_profile", {})
+        if isinstance(cap_profile, dict) and cap_profile:
+            cap_notes = []
+            if cap_profile.get("strict_en_titles"):
+                if cap_profile.get("strict_title_case", True):
+                    cap_notes.append(
+                        f"thẻ `<title>` phản chiếu đúng kiểu chữ của từng câu gốc "
+                        f"({int(cap_profile.get('title_case_ratio', 1.0)*100)}% câu tiêu đề viết hoa Title Case thì giữ Title Case, "
+                        f"nhưng TUYỆT ĐỐI giữ viết thường dạng Sentence Case nếu tiêu đề gốc viết kiểu câu thường)"
+                    )
+                else:
+                    cap_notes.append("thẻ `<title>` ưu tiên viết tự nhiên/Sentence Case theo tiêu đề gốc")
+            if cap_profile.get("multiline_pairs"):
+                nl_desc = "giữ đúng số lượng `\\n`" if cap_profile.get("strict_newline_count", True) else "linh hoạt ngắt dòng"
+                cap_notes.append(f"ngắt dòng `{cap_profile.get('newline_style', 'escaped')}` ({nl_desc})")
+            mid_terms = [str(x.get("term", "")).strip() for x in cap_profile.get("mid_sentence_capitalized_terms", [])[:8] if isinstance(x, dict) and x.get("term")]
+            if mid_terms:
+                cap_notes.append(f"giữ viết hoa Title Case cho cụm danh từ viết hoa giữa câu tiêu biểu của dự án ({', '.join(mid_terms)})")
+            if cap_notes:
+                profile_lines.append(f"- **Capitalization & Formatting:** {'; '.join(cap_notes)}.")
         if profile_lines:
             lines.extend(["## 1. CORE STYLE DIRECTIVES", "", *profile_lines, ""])
 
@@ -1109,6 +1231,7 @@ class KnowledgeDistiller:
             min_freq=min_term_lines,
         )
         granular_stats = self._analyze_granular_statistics(learning_bank)
+        cap_profile = self._extract_capitalization_profile(learning_bank)
 
         should_use_ai = self.use_ai_style if use_ai_style is None else use_ai_style
         if should_use_ai:
@@ -1120,6 +1243,7 @@ class KnowledgeDistiller:
                 common_candidates=common_candidates,
                 unchanged_entities=unchanged_entities,
                 granular_stats=granular_stats,
+                cap_profile=cap_profile,
                 max_samples=sample_limit,
             )
         else:
@@ -1149,10 +1273,39 @@ class KnowledgeDistiller:
             "suggested_glossary_for_review": final_suggested,
             "common_phrase_candidates": common_candidates,
             "unchanged_entities_for_review": unchanged_entities,
+            "capitalization_profile": cap_profile,
             "granular_statistics": granular_stats,
             "deep_stylistic_profile": deep_profile,
             "style_by_category": cat_style,
             "evidence_based_rules": ev_rules,
             "anti_patterns": anti_patterns,
             "golden_few_shot_pairs": all_valid_pairs,
+        }
+
+    def build_pack_config(self, project_name: str, knowledge_pack: Dict) -> Dict:
+        """Tạo cấu hình QA & tinh chỉnh dịch riêng cho từng dự án (xuất ra pack_config.json trong knowledge_packs/)."""
+        cap = knowledge_pack.get("capitalization_profile", {}) if isinstance(knowledge_pack, dict) else {}
+        return {
+            "project": project_name,
+            "newline_style": cap.get("newline_style", "escaped"),
+            "qa_checks": {
+                "strict_title_case": bool(cap.get("strict_title_case", True)),
+                "strict_newline_count": bool(cap.get("strict_newline_count", True)),
+                "strict_special_id_case": True,
+                "strict_ui_expansion": True,
+                "strip_hallucinated_tags": True,
+            },
+            "translation_tuning": {
+                "single_long_prose_min_words": 38,
+                "example_top_k": 5,
+                "example_min_sim": 0.18,
+            },
+            "capitalization_summary": {
+                "title_case_ratio": cap.get("title_case_ratio", 1.0),
+                "exact_newline_ratio": cap.get("exact_newline_ratio", 1.0),
+                "mid_sentence_capitalized_terms": [
+                    x.get("term", "") for x in cap.get("mid_sentence_capitalized_terms", [])
+                    if isinstance(x, dict) and x.get("term")
+                ],
+            },
         }

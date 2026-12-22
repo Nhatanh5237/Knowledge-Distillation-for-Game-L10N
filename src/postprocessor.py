@@ -9,7 +9,16 @@ from src.preprocessor import UniversalTextPreprocessor
 
 class TextPostprocessor:
     _TOKEN_RE = re.compile(r'\[T\d+\]')
-    _HTML_TAG_RE = re.compile(r'<(/?)([a-zA-Z0-9_-]+)(?:=[^>]*)?>')
+    _HTML_TAG_RE = re.compile(r'<(/?)([a-zA-Z][a-zA-Z0-9_-]*)(?:=[^>\n]*)?>')
+    _VI_TITLE_CONNECTORS = {
+        "của", "và", "về", "cho", "trong", "với", "từ", "ở", "tại", "đến", "là", "một",
+        "các", "những", "như", "hay", "hoặc", "để", "khi", "nếu", "theo", "qua", "bằng",
+        "trên", "dưới", "sau", "trước", "vì", "do", "nên", "mà", "ml", "mg", "cm", "mm", "km", "kg", "nm",
+    }
+    _EN_TITLE_CONNECTORS = {
+        "a", "an", "the", "of", "in", "on", "at", "to", "for", "and", "or",
+        "over", "from", "with", "as", "by", "its", "it", "is", "are", "into", "vs",
+    }
     _EN_FUNCTION_WORDS = {
         "the", "and", "that", "this", "with", "from", "your", "you", "are", "was", "were",
         "have", "has", "had", "not", "but", "for", "will", "would", "should", "could",
@@ -93,6 +102,31 @@ class TextPostprocessor:
         return tgt.strip()
 
     @staticmethod
+    def normalize_newlines(source_text: str, translated_text: str) -> str:
+        """
+        Chuẩn hóa định dạng xuống dòng của bản dịch khớp với kiểu nguồn:
+        - Nếu nguồn dùng tag literal \\n (không có newline thật): khôi phục mọi newline thật \\n về \\n,
+          gộp cặp trùng \\n\\n phát sinh do dư newline và bù \\n cuối nếu nguồn kết thúc bằng \\n.
+        - Nếu nguồn dùng newline thật: chuyển literal \\n bị thoát nhầm về newline thật.
+        """
+        if not translated_text:
+            return translated_text
+        src = "" if source_text is None else str(source_text)
+        tgt = str(translated_text).replace("\r\n", "\n")
+
+        src_has_escaped = "\\n" in src
+        src_has_raw = "\n" in src
+        if src_has_escaped and not src_has_raw:
+            tgt = re.sub(r'\\n[ \t]*\n', lambda _: "\\n", tgt)
+            tgt = tgt.replace("\n", "\\n")
+            if re.search(r'\\n[ \t]*$', src) and not re.search(r'\\n[ \t]*$', tgt):
+                if tgt.count("\\n") < src.count("\\n"):
+                    tgt = f"{tgt.rstrip()} \\n"
+        elif src_has_raw and not src_has_escaped:
+            tgt = tgt.replace("\\n", "\n")
+        return tgt
+
+    @staticmethod
     def sanitize_short_ui_period(
         source_text: str,
         translated_text: str,
@@ -120,14 +154,22 @@ class TextPostprocessor:
         category: str = "Item/Skill",
         preprocessor: Optional[UniversalTextPreprocessor] = None,
         allowed_unchanged: Optional[set] = None,
+        qa_config: Optional[Dict[str, bool]] = None,
     ) -> List[str]:
         """
         Kiểm tra nhanh lỗi chất lượng trên CPU (0 API call):
-        1) Mất tag [T*] hoặc lệch cặp thẻ mở/đóng HTML/RichText
-        2) Không tuân thủ cặp thuật ngữ trong matched_glossary
-        3) Sót cụm tiếng Anh chưa dịch
-        4) Giãn nở câu quá dài ở nhóm UI (> x2.2)
+        1) Mất tag [T*], lệch cặp thẻ <...>, hoặc lệch số lượng thẻ \\n
+        2) Tiêu đề <title> chưa viết hoa Title Case hoặc sai hoa mã định danh
+        3) Không tuân thủ cặp thuật ngữ trong matched_glossary
+        4) Sót cụm tiếng Anh chưa dịch
+        5) Giãn nở câu quá dài ở nhóm UI (> x2.2)
         """
+        qa_cfg = qa_config or {}
+        check_newlines = bool(qa_cfg.get("strict_newline_count", True))
+        check_title_case = bool(qa_cfg.get("strict_title_case", True))
+        check_special_id = bool(qa_cfg.get("strict_special_id_case", True))
+        check_ui_exp = bool(qa_cfg.get("strict_ui_expansion", True))
+
         issues: List[str] = []
         prep = preprocessor or UniversalTextPreprocessor()
         src = "" if source_text is None else str(source_text).strip()
@@ -144,9 +186,95 @@ class TextPostprocessor:
         if src_tags != tgt_tags:
             issues.append("Lệch số lượng hoặc cặp thẻ định dạng <...>")
 
-        # Kiểm tra tuân thủ glossary cho từng dòng
+        # Kiểm tra số lượng thẻ/dấu xuống dòng (\n)
+        if check_newlines:
+            src_nl = src.count("\\n") + src.count("\n")
+            tgt_nl = tgt.count("\\n") + tgt.count("\n")
+            if src_nl > 0 and tgt_nl != src_nl:
+                issues.append(f"Lệch số lượng thẻ xuống dòng (\\n): bản dịch có {tgt_nl}/{src_nl}")
+
         tgt_clean = prep.strip_tags(tgt)
         tgt_clean_low = tgt_clean.lower()
+        allowed_low = {str(w).strip().lower() for w in (allowed_unchanged or set()) if str(w).strip()}
+        for en_t, vi_t in (matched_glossary or {}).items():
+            for tok in re.findall(r'[a-zA-Z]{2,}', f"{en_t} {vi_t}"):
+                allowed_low.add(tok.lower())
+
+        # Kiểm tra chưa dịch hoặc phản chiếu kiểu viết hoa bên trong thẻ <title>...</title>
+        src_titles = re.findall(r'<title>(.*?)</title>', src, flags=re.IGNORECASE | re.DOTALL)
+        tgt_titles = re.findall(r'<title>(.*?)</title>', tgt, flags=re.IGNORECASE | re.DOTALL)
+        if src_titles and len(src_titles) == len(tgt_titles):
+            for st_raw, tt_raw in zip(src_titles, tgt_titles):
+                st_clean_title = prep.strip_tags(st_raw).strip()
+                tt_clean_title = prep.strip_tags(tt_raw).strip()
+                if st_clean_title and st_clean_title.lower() == tt_clean_title.lower():
+                    alpha_words = re.findall(r'[a-zA-Z]{2,}', st_clean_title)
+                    translatable = [
+                        w for w in alpha_words
+                        if not w.isupper() and w.lower() not in allowed_low
+                    ]
+                    if len(alpha_words) >= 2 and len(translatable) >= 1:
+                        issues.append(
+                            f"Nội dung bên trong thẻ <title>...</title> chưa được dịch sang tiếng Việt ('{st_clean_title}'); hãy dịch nội dung bên trong và chỉ giữ nguyên cặp thẻ <title></title>"
+                        )
+                        continue
+
+                if not check_title_case:
+                    continue
+                st_words = re.findall(r"[A-Za-z0-9'-]+", st_clean_title)
+                en_content = [
+                    w for w in st_words
+                    if sum(c.isalpha() for c in w) >= 2 and w.lower() not in self._EN_TITLE_CONNECTORS
+                ]
+                lower_en = [w for w in en_content if w[0].islower()]
+                is_sentence_case = (
+                    (len(lower_en) >= 2)
+                    or (len(lower_en) == 1 and len(en_content) <= 4 and any(w[0].islower() for w in en_content[1:3]))
+                )
+                tt_tokens_all = re.findall(r"[A-Za-zÀ-ỹ0-9'-]+", tt_clean_title)
+
+                if is_sentence_case and not st_raw.isupper() and len(tt_tokens_all) >= 2:
+                    upper_en_toks = {w.lower() for w in st_words if w and w[0].isupper()}
+                    extra_caps = [
+                        w for w in tt_tokens_all[1:]
+                        if any(c.isalpha() for c in w) and w[0].isupper() and w.lower() not in upper_en_toks
+                    ]
+                    if len(extra_caps) >= 3 or (len(tt_tokens_all) <= 5 and len(extra_caps) >= 2):
+                        issues.append(
+                            "Tiêu đề trong <title>...</title> bị viết hoa từng từ dù bản gốc viết kiểu câu thường (Sentence Case); hãy bỏ viết hoa thừa trừ chữ đầu và tên riêng"
+                        )
+                        break
+
+                if not is_sentence_case:
+                    long_en = [w for w in st_words if sum(c.isalpha() for c in w) >= 4]
+                    is_strict_title_case = len(long_en) >= 2 and all(w[0].isupper() for w in long_en)
+                    if not is_strict_title_case:
+                        continue
+                    tt_words = re.findall(r"[A-Za-zÀ-ỹ]+", tt_clean_title)
+                    non_conn = [w for w in tt_words if w.lower() not in self._VI_TITLE_CONNECTORS]
+                    streak, max_streak = 0, 0
+                    for w in non_conn:
+                        if w[0].islower():
+                            streak += 1
+                            max_streak = max(max_streak, streak)
+                        else:
+                            streak = 0
+                    if max_streak >= 3 or (len(non_conn) >= 3 and max_streak >= 2 and non_conn[1][0].islower()):
+                        issues.append("Tiêu đề trong <title>...</title> chưa viết hoa chuẩn Title Case theo bản gốc")
+                        break
+
+        # Kiểm tra giữ đúng chữ hoa của mã định danh / tên riêng đặc thù có gạch nối hoặc chữ số
+        if check_special_id:
+            src_clean_plain = prep.strip_tags(src)
+            tgt_clean_all = prep.strip_tags(tgt)
+            special_ids = re.findall(r'\b[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+\b', src_clean_plain)
+            for sid in special_ids:
+                if any(c.isdigit() for c in sid) or sum(c.isupper() for c in sid) >= 2:
+                    if sid not in tgt_clean_all and sid.lower() in tgt_clean_all.lower():
+                        issues.append(f"Sai viết hoa tên riêng/mã '{sid}'")
+                        break
+
+        # Kiểm tra tuân thủ glossary cho từng dòng
         for en_t, vi_t in (matched_glossary or {}).items():
             vi_clean = str(vi_t).strip()
             if not vi_clean:
@@ -155,10 +283,6 @@ class TextPostprocessor:
                 issues.append(f"Chưa dùng đúng glossary '{en_t}' -> '{vi_clean}'")
 
         # Kiểm tra sót tiếng Anh chưa dịch (bỏ qua từ trong glossary / unchanged / chữ viết hoa toàn bộ)
-        allowed_low = {str(w).strip().lower() for w in (allowed_unchanged or set()) if str(w).strip()}
-        for en_t, vi_t in (matched_glossary or {}).items():
-            for tok in re.findall(r'[a-zA-Z]{2,}', f"{en_t} {vi_t}"):
-                allowed_low.add(tok.lower())
 
         src_wc = prep.count_words(src)
         tgt_wc = prep.count_words(tgt)
@@ -179,7 +303,7 @@ class TextPostprocessor:
                     issues.append(f"Sót cụm tiếng Anh chưa dịch ({', '.join(func_hits[:3])})")
 
         # Kiểm tra độ giãn nở quá mức ở nhãn UI ngắn
-        if category == "UI" and src_wc >= 2 and tgt_wc > max(7, int(src_wc * 2.2)):
+        if check_ui_exp and category == "UI" and src_wc >= 2 and tgt_wc > max(7, int(src_wc * 2.2)):
             issues.append(f"Nhãn UI quá dài ({tgt_wc}/{src_wc} từ), cần rút gọn súc tích hơn")
 
         return issues

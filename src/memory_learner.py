@@ -59,7 +59,7 @@ class MultiGameMemoryLearner:
 
     @staticmethod
     def _plural_possessive_aliases(term: str) -> List[str]:
-        """Sinh biến thể số nhiều / sở hữu cách cơ bản cho thuật ngữ ASCII (vd Stun Prod -> Stun Prods)."""
+        """Sinh biến thể số nhiều / sở hữu cách cơ bản cho thuật ngữ ASCII (dạng -s, -es, -ies, 's)."""
         clean = term.strip()
         if len(clean) < 3 or not clean.isascii() or not clean[-1].isalpha():
             return []
@@ -81,9 +81,9 @@ class MultiGameMemoryLearner:
         for folder in config_dirs:
             for json_file in sorted(glob.glob(os.path.join(folder, "*.json"))):
                 fname = os.path.basename(json_file)
-                # Bỏ qua mọi file gợi ý tự động, chỉ nạp từ điển thủ công (glossary.json)
+                # Bỏ qua mọi file cấu hình/gợi ý tự động, chỉ nạp từ điển thủ công (glossary.json)
                 if (
-                    fname in {"tags.json", "project.json", "glossary_suggested.json"}
+                    fname in {"tags.json", "project.json", "glossary_suggested.json", "pack_config.json"}
                     or fname.endswith("_knowledge_full.json")
                 ):
                     continue
@@ -224,7 +224,7 @@ class MultiGameMemoryLearner:
                 if sim_val < min_sim:
                     continue
                 mem_len = self._bank_lengths[mem_idx]
-                # Tránh kéo các nhãn UI ngắn (vd 'Select Fuel Cell') làm nhiễu câu Lore/Dialogue dài
+                # Tránh kéo các nhãn UI ngắn làm nhiễu câu văn bản/hội thoại dài
                 if q_len >= 15 and mem_len <= 5 and sim_val < 0.70:
                     continue
                 len_ratio = min(q_len, mem_len) / max(q_len, mem_len)

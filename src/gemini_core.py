@@ -279,10 +279,13 @@ class GeminiTranslatorCore:
         genre_tone = meta.get("genre_and_tone", "Game localization")
         rules_block = rules_text.strip() if rules_text and rules_text.strip() else "Tuân thủ chuẩn xác ngữ nghĩa và văn phong tự nhiên."
 
+        tuning = meta.get("_translation_tuning") if isinstance(meta.get("_translation_tuning"), dict) else {}
+        long_prose_min_words = max(20, int(tuning.get("single_long_prose_min_words", 38)))
+
         if (
             len(batch_items) == 1
             and batch_items[0].get("cat") in {"Lore", "Dialogue"}
-            and len(str(batch_items[0].get("text", "")).split()) >= 45
+            and len(str(batch_items[0].get("text", "")).split()) >= long_prose_min_words
         ):
             return self._translate_single_long_prose(
                 item=batch_items[0],
@@ -297,7 +300,7 @@ class GeminiTranslatorCore:
             )
 
         has_long_prose = any(
-            it.get("cat") in {"Lore", "Dialogue"} and len(str(it.get("text", "")).split()) >= 45
+            it.get("cat") in {"Lore", "Dialogue"} and len(str(it.get("text", "")).split()) >= long_prose_min_words
             for it in batch_items
         )
 
@@ -309,18 +312,22 @@ class GeminiTranslatorCore:
             "của từng câu/đoạn trước khi dịch; tuyệt đối KHÔNG bỏ sót ý, đảo ngược phủ định hay bịa thêm chi tiết không có trong bản gốc.\n"
             "2. DIỄN ĐẠT TIẾNG VIỆT SÁNG RÕ & CHỐNG DỊCH THÔ: Viết lại hoàn toàn tự nhiên theo tư duy tiếng Việt bản ngữ, "
             "ưu tiên cách diễn đạt mượt mà tương đương bản dịch LLM chất lượng cao:\n"
-            "   - Chuyển cụm danh từ ghép dài, cấu trúc bị động hoặc điều kiện kỹ thuật thành mệnh đề tiếng Việt mạch lạc "
-            "(VD: 'below a maximum average temperature of 700K' -> 'sao cho nhiệt độ trung bình không vượt quá 700K'; "
-            "'powered by' -> 'vận hành bằng'; 'hard landing' -> 'hạ cánh mạnh'; 'check alignment' -> 'kiểm tra độ thẳng hàng').\n"
-            "   - Không viết hoa Title Case tràn lan cho các tính từ hoặc cụm mô tả kỹ thuật nằm giữa câu văn xuôi (chỉ viết hoa tiêu đề/tên riêng).\n"
-            "   - Nhất quán thuật ngữ nội đoạn: cùng một khái niệm trong cùng đoạn/tài liệu (như 'reactor cell'/'fuel cell') dùng thống nhất một cách dịch xuyên suốt.\n\n"
+            "   - Chuyển cụm danh từ ghép dài, cấu trúc bị động hoặc điều kiện kỹ thuật thành mệnh đề tiếng Việt mạch lạc, tự nhiên (tránh ghép từ máy móc kiểu word-by-word).\n"
+            "   - QUY TẮC VIẾT HOA THEO TỪNG DÒNG BẢN GỐC (CASE-MIRRORING): "
+            "(1) Tiêu đề bên trong <title>...</title> BẮT BUỘC phải dịch sang tiếng Việt (chỉ giữ nguyên cặp thẻ vỏ <title></title> và tên riêng/mã hiệu bên trong nếu có; KHÔNG bao giờ bỏ nguyên cả cụm tiêu đề tiếng Anh), đồng thời phản chiếu đúng kiểu viết hoa của CHÍNH dòng tiếng Anh đó: "
+            "nếu tiếng Anh viết hoa từng từ chính (Title Case) -> dịch Title Case tiếng Việt (chỉ từ nối ngắn như 'của', 'về', 'cho' viết thường); "
+            "ngược lại, nếu tiếng Anh viết kiểu câu thường (Sentence Case, các danh từ/động từ chung phía sau viết thường) -> dịch kiểu câu bình thường (chỉ viết hoa chữ cái đầu tiên và tên riêng, TUYỆT ĐỐI KHÔNG tự ý viết hoa từng từ trong <title>); "
+            "nếu tiếng Anh IN HOA TOÀN BỘ -> giữ IN HOA TOÀN BỘ; "
+            "(2) Danh từ riêng, mã định danh/thương hiệu giữ nguyên chữ hoa gốc; các tên vật phẩm, kỹ năng, màn hình/hệ thống được VIẾT HOA chữ cái đầu giữa câu tiếng Anh khi dịch PHẢI viết hoa Title Case cả cụm danh từ tương ứng; "
+            "(3) Các cụm mô tả/tính từ viết thường trong bản gốc thì viết thường tự nhiên giữa câu tiếng Việt.\n"
+            "   - Nhất quán thuật ngữ nội đoạn: cùng một khái niệm trong cùng đoạn/tài liệu phải giữ thống nhất một cách dịch xuyên suốt.\n\n"
             f"QUY TẮC & HƯỚNG DẪN DỰ ÁN:\n{rules_block}\n\n"
             "RÀNG BUỘC KỸ THUẬT:\n"
             "- TỪ ĐIỂN (GLOSSARY): Nếu có 'glossary', bắt buộc dùng đúng 100% các cặp thuật ngữ đã quy định.\n"
             "- MẪU THAM KHẢO: Nếu có 'human_style_examples', tham khảo giọng văn (dùng nguyên bản nếu trùng khớp câu gốc); nếu không có hoặc câu mang ý mới, tự do diễn đạt tự nhiên nhất.\n"
             "- ĐỘ DÀI TỰ NHIÊN: Chất lượng, đúng nghĩa và sự tự nhiên quan trọng hơn độ giãn nở từ; dịch gọn gàng, đúng trọng tâm, không kéo dài hay cắt xén làm sai nghĩa.\n"
-            "- BẢO TOÀN ĐỊNH DẠNG TUYỆT ĐỐI: Giữ nguyên vẹn các token [T0], [T1]... và các thẻ cấu trúc có sẵn (<title>, </title>, <page>, <b>, <i>, \\n); "
-            "TUYỆT ĐỐI KHÔNG tự ý sinh thêm bất kỳ thẻ <...> mới nào (như <i>, <b>, <page>) không có trong bản gốc.\n"
+            "- BẢO TOÀN ĐỊNH DẠNG TUYỆT ĐỐI: Giữ nguyên vẹn mọi token [T0], [T1]..., thẻ cấu trúc (<title>, </title>, <page>, <b>, <i>) và ĐÚNG SỐ LƯỢNG + VỊ TRÍ các thẻ xuống dòng \\n; "
+            "TUYỆT ĐỐI KHÔNG tự ý xóa bớt \\n, không biến \\n thành xuống dòng thật khác với gốc, và không tự thêm bất kỳ thẻ <...> mới nào.\n"
             "- ĐỊNH DẠNG ĐẦU RA: Chỉ trả về DUY NHẤT một JSON object hợp lệ dạng {\"ID\": \"bản dịch\"}, không kèm markdown hay giải thích."
         )
 
@@ -410,6 +417,7 @@ class GeminiTranslatorCore:
             return {}
 
         uses_escaped_nl = ("\\n" in src_raw and "\n" not in src_raw)
+        has_trailing_nl = bool(re.search(r'(?:\\n|\n)[ \t]*$', str(item.get("text", ""))))
         clean_src = src_raw.replace("\\n", "\n") if uses_escaped_nl else src_raw
 
         ctx_sections = []
@@ -432,13 +440,14 @@ class GeminiTranslatorCore:
             f"Bạn là mô hình dịch thuật ngôn ngữ tự nhiên chuyên nghiệp từ {src_lang} sang {tgt_lang} (Bối cảnh: {genre_tone}).\n"
             "Hãy đọc toàn bộ đoạn văn trước khi dịch để hiểu đúng ngữ cảnh chuyên môn, cấu trúc kỹ thuật và giọng văn.\n"
             "NGUYÊN TẮC DỊCH:\n"
-            "1. Hiểu chính xác nghĩa chuyên ngành theo ngữ cảnh toàn bài và giữ nhất quán một thuật ngữ xuyên suốt đoạn "
-            "(ví dụ: trong tài liệu kỹ thuật/lò phản ứng, 'reactor cell'/'fuel cell' là 'buồng phản ứng'/'buồng nhiên liệu', không dịch máy móc thành 'tế bào').\n"
-            "2. Diễn đạt tiếng Việt mượt mà, sáng rõ theo tư duy bản ngữ (tránh dịch thụ động hay cụm danh từ cứng nhắc; chuyển thông số/điều kiện thành mệnh đề tự nhiên; "
-            "chỉ viết hoa Title Case cho tiêu đề hoặc tên riêng, không viết hoa tràn lan giữa câu văn xuôi).\n"
-            "3. Giữ nguyên vẹn các token [T0], [T1]... và các thẻ cấu trúc có sẵn (<title>, </title>, <page>, <b>, <i>, dấu xuống dòng); "
-            "TUYỆT ĐỐI KHÔNG tự ý thêm bất kỳ thẻ <...> nào không có trong bản gốc.\n"
-            "4. Chỉ trả về DUY NHẤT văn bản tiếng Việt đã dịch, không bọc JSON, không markdown block, không giải thích.\n\n"
+            "1. Hiểu chính xác nghĩa chuyên ngành theo ngữ cảnh toàn bài và giữ nhất quán một thuật ngữ xuyên suốt cả đoạn văn (không đổi qua lại giữa hai nghĩa khác nhau cho cùng một khái niệm).\n"
+            "2. Diễn đạt tiếng Việt mượt mà, sáng rõ theo tư duy bản ngữ (tránh dịch thụ động hay cụm danh từ cứng nhắc; chuyển thông số/điều kiện thành mệnh đề tự nhiên).\n"
+            "3. QUY TẮC VIẾT HOA THEO TỪNG DÒNG BẢN GỐC (CASE-MIRRORING): "
+            "(a) Bên trong <title>...</title>, BẮT BUỘC phải dịch phần văn bản tiêu đề sang tiếng Việt (chỉ giữ nguyên cặp thẻ <title></title> và tên riêng/mã hiệu bên trong nếu có; TUYỆT ĐỐI KHÔNG giữ nguyên cả tiêu đề tiếng Anh), đồng thời phản chiếu đúng kiểu chữ của chính dòng tiếng Anh đó: chỉ viết hoa Title Case khi tiêu đề gốc viết Title Case; nếu tiêu đề gốc viết kiểu câu thường (Sentence Case, các danh từ/động từ phía sau viết thường) thì chỉ viết hoa chữ cái đầu tiên và tên riêng, TUYỆT ĐỐI KHÔNG tự ý viết hoa từng chữ giữa tiêu đề; "
+            "(b) Nếu tên vật phẩm, kỹ năng, màn hình hay định danh riêng trong bản gốc được VIẾT HOA giữa câu thì giữ nguyên mã/tên riêng gốc hoặc dịch sang cụm Title Case tương ứng; từ viết thường trong tiếng Anh thì viết thường giữa câu.\n"
+            "4. Giữ nguyên vẹn mọi token [T0], [T1]..., thẻ cấu trúc (<title>, </title>, <page>, <b>, <i>) và giữ CHÍNH XÁC số lượng + vị trí các dòng xuống dòng (\\n); "
+            "TUYỆT ĐỐI KHÔNG gộp dòng làm mất ngắt dòng và KHÔNG tự ý thêm bất kỳ thẻ <...> mới nào.\n"
+            "5. Chỉ trả về DUY NHẤT văn bản tiếng Việt đã dịch, không bọc JSON, không markdown block, không giải thích.\n\n"
             f"HƯỚNG DẪN VĂN PHONG DỰ ÁN:\n{rules_text}{extra_ctx}"
         )
 
@@ -488,6 +497,10 @@ class GeminiTranslatorCore:
             translated = re.sub(r'\s*```$', '', translated).strip()
         if uses_escaped_nl:
             translated = translated.replace("\r\n", "\n").replace("\n", "\\n")
+            if has_trailing_nl and not re.search(r'\\n[ \t]*$', translated):
+                translated = f"{translated.rstrip()} \\n"
+        elif has_trailing_nl and not translated.endswith("\n"):
+            translated = f"{translated.rstrip()}\n"
         return {item_id: translated} if translated else {}
 
     def repair_batch(
@@ -511,10 +524,10 @@ class GeminiTranslatorCore:
             "Các câu dưới đây đã có bản dịch nháp ('draft') nhưng bị phát hiện lỗi cụ thể trong 'issues'.\n"
             "NHIỆM VỤ: Sửa triệt để các lỗi trong 'issues' để tạo bản dịch tự nhiên, chuẩn xác và súc tích:\n"
             "- Nếu thiếu glossary -> bắt buộc dùng đúng cặp thuật ngữ trong 'glossary'.\n"
-            "- Nếu sót tiếng Anh -> dịch sang tiếng Việt tự nhiên (trừ tên riêng/thuật ngữ được phép giữ).\n"
+            "- Nếu sót tiếng Anh hoặc chưa dịch nội dung bên trong <title>...</title> -> BẮT BUỘC dịch phần chữ bên trong sang tiếng Việt tự nhiên (chỉ giữ cặp thẻ <title></title> và mã/tên riêng đặc thù).\n"
+            "- Nếu lỗi viết hoa <title> hoặc tên riêng -> phản chiếu đúng kiểu của 'source': Title Case nếu 'source' trong <title> viết hoa từng từ; ngược lại hạ về Sentence Case (chỉ viết hoa chữ đầu và tên riêng) nếu <title> trong 'source' viết kiểu câu thường.\n"
             "- Nếu UI quá dài -> rút gọn súc tích, vừa khung hiển thị, không thêm dấu chấm cuối nhãn UI.\n"
-            "- Bảo toàn tuyệt đối mọi token [T0], [T1]... và thẻ cấu trúc (<title>, <page>, <b>, <i>, \\n) đúng theo 'source'; "
-            "xóa sạch mọi thẻ <...> dư thừa không có trong 'source'.\n"
+            "- Nếu lệch số lượng thẻ \\n hoặc <...> -> khôi phục ĐÚNG số lượng + vị trí \\n và các thẻ gốc theo 'source'; xóa sạch mọi thẻ <...> dư thừa.\n"
             "Chỉ trả về DUY NHẤT JSON object {\"ID\": \"bản dịch đã sửa\"}."
         )
         if rules_block:

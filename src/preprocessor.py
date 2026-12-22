@@ -7,7 +7,7 @@ from typing import Dict, List, Tuple
 class UniversalTextPreprocessor:
     # Các mẫu thẻ/biến phổ biến trên Unity, Unreal, RPG Maker, Ren'Py, Godot
     DEFAULT_PATTERNS = [
-        r'<[^>]+>',                          # Thẻ XML/HTML/RichText: <color=...>, <mspace=1.5em>, </color>
+        r'</?[a-zA-Z](?:(?!\\n)[^>\n])*>',   # Thẻ XML/HTML/RichText: <color=...>, <mspace=1.5em>, </color> (tránh nuốt nhầm dấu < như <2nm)
         r'\{\{[^}]+\}\}',                    # Biến ngoặc kép: {{player}}
         r'\{[^}]+\}',                        # Biến Unity/Unreal/Ren'Py: {0}, {name}, {w=0.5}
         r'\[[a-zA-Z0-9_]+\]',                # Biến Ren'Py/BBCode: [player], [b], [/b]

@@ -135,17 +135,24 @@ def run_train_pipeline(
     with open(rules_path, "w", encoding="utf-8") as f:
         f.write(rules_md)
 
+    pack_cfg_path = os.path.join(export_dir, "pack_config.json")
+    pack_cfg = distiller.build_pack_config(proj.project_name, knowledge_pack)
+    with open(pack_cfg_path, "w", encoding="utf-8") as f:
+        json.dump(pack_cfg, f, ensure_ascii=False, indent=2)
+
     return {
         "status": "ok",
         "pack_dir": os.path.relpath(export_dir, BASE_DIR),
         "pack_abs_dir": export_dir,
         "rules_path": rules_path,
+        "pack_config_path": pack_cfg_path,
         "source_csv": os.path.basename(target_csv),
         "sample_count": len(completed_memory),
         "learning_stats": knowledge_pack.get("learning_stats", {}),
         "manual_glossary_count": len(knowledge_pack.get("manual_glossary", {})),
         "suggested_glossary": suggested,
         "rules_preview": rules_md,
+        "pack_config": pack_cfg,
         "knowledge_pack": knowledge_pack,
     }
 
@@ -226,11 +233,30 @@ def run_translate_pipeline(
     memory_bank = learner.build_memory_bank(df, src_col, human_col)
     existing_en = {item[0] for item in memory_bank}
     unchanged_allowed = set()
+    qa_cfg: Dict[str, Any] = {}
+    translation_tuning: Dict[str, Any] = {}
+
+    pack_cfg_path = os.path.join(knowledge_source_dir, "pack_config.json")
+    if os.path.isfile(pack_cfg_path):
+        with open(pack_cfg_path, "r", encoding="utf-8") as f:
+            loaded_cfg = json.load(f)
+            if isinstance(loaded_cfg, dict):
+                if isinstance(loaded_cfg.get("qa_checks"), dict):
+                    qa_cfg = loaded_cfg["qa_checks"]
+                if isinstance(loaded_cfg.get("translation_tuning"), dict):
+                    translation_tuning = loaded_cfg["translation_tuning"]
 
     full_json_files = glob.glob(os.path.join(knowledge_source_dir, "*_knowledge_full.json"))
     if full_json_files:
         with open(full_json_files[0], "r", encoding="utf-8") as f:
             pack_data = json.load(f)
+            # Hỗ trợ đọc cấu hình dự án từ knowledge_full.json nếu chưa có pack_config.json
+            if not qa_cfg and isinstance(pack_data.get("capitalization_profile"), dict):
+                cap = pack_data["capitalization_profile"]
+                qa_cfg = {
+                    "strict_title_case": bool(cap.get("strict_title_case", True)),
+                    "strict_newline_count": bool(cap.get("strict_newline_count", True)),
+                }
             for ent in pack_data.get("unchanged_entities_for_review", []):
                 for tok in re.findall(r'[a-zA-Z]{2,}', str(ent)):
                     unchanged_allowed.add(tok.lower())
@@ -379,6 +405,13 @@ def run_translate_pipeline(
                 return overlay[lid]
             return str(hum_l[i]).strip() or str(mac_l[i]).strip()
 
+        ex_top_k = max(1, int(translation_tuning.get("example_top_k", 5)))
+        ex_min_sim = float(translation_tuning.get("example_min_sim", 0.18))
+        strip_halluc_tags = bool(qa_cfg.get("strip_hallucinated_tags", True))
+        runtime_meta = dict(proj.meta or {})
+        if translation_tuning:
+            runtime_meta["_translation_tuning"] = translation_tuning
+
         def translate_one(batch_indices: List[int]) -> Dict[int, Any]:
             with cpu_lock:
                 batch_payload = []
@@ -399,7 +432,9 @@ def run_translate_pipeline(
                     batch_en_raw.append(en_raw)
                     batch_payload.append({"id": item_key, "cat": cat, "text": masked_en})
 
-                raw_style_examples = learner.retrieve_style_examples(batch_en_raw, memory_bank, top_k=5)
+                raw_style_examples = learner.retrieve_style_examples(
+                    batch_en_raw, memory_bank, top_k=ex_top_k, min_sim=ex_min_sim
+                )
                 style_examples = []
                 for ex in raw_style_examples:
                     m_en, m_vi = preprocessor.mask_example_pair(
@@ -428,7 +463,7 @@ def run_translate_pipeline(
                     style_examples=style_examples,
                     matched_glossary=matched_glossary,
                     rules_text=learner.rules_text,
-                    project_meta=proj.meta,
+                    project_meta=runtime_meta,
                     previous_translated=ctx_before,
                     next_sources=ctx_after,
                 )
@@ -452,7 +487,9 @@ def run_translate_pipeline(
                     final_vi, missing_tags = postprocessor.unmask_and_repair_checked(raw_draft, tag_maps[item_key])
                     if not final_vi:
                         continue
-                    final_vi = postprocessor.strip_hallucinated_tags(str(src_l[idx]), final_vi)
+                    final_vi = postprocessor.normalize_newlines(str(src_l[idx]), final_vi)
+                    if strip_halluc_tags:
+                        final_vi = postprocessor.strip_hallucinated_tags(str(src_l[idx]), final_vi)
                     final_vi = postprocessor.sanitize_short_ui_period(
                         str(src_l[idx]), final_vi, item_cats[item_key], preprocessor
                     )
@@ -464,6 +501,7 @@ def run_translate_pipeline(
                         category=item_cats[item_key],
                         preprocessor=preprocessor,
                         allowed_unchanged=unchanged_allowed,
+                        qa_config=qa_cfg,
                     )
                     draft_state[idx] = (final_vi, bool(missing_tags), issues, raw_draft)
                     if issues and auto_repair_qa:
@@ -483,7 +521,7 @@ def run_translate_pipeline(
                         repair_items=repair_candidates,
                         matched_glossary=matched_glossary,
                         rules_text=learner.rules_text,
-                        project_meta=proj.meta,
+                        project_meta=runtime_meta,
                     )
                 except Exception as e:
                     if is_auth_error(e):
@@ -499,7 +537,9 @@ def run_translate_pipeline(
                             repaired_map[item_key], tag_maps[item_key]
                         )
                         if cand_vi:
-                            cand_vi = postprocessor.strip_hallucinated_tags(str(src_l[idx]), cand_vi)
+                            cand_vi = postprocessor.normalize_newlines(str(src_l[idx]), cand_vi)
+                            if strip_halluc_tags:
+                                cand_vi = postprocessor.strip_hallucinated_tags(str(src_l[idx]), cand_vi)
                             cand_vi = postprocessor.sanitize_short_ui_period(
                                 str(src_l[idx]), cand_vi, item_cats[item_key], preprocessor
                             )
@@ -511,6 +551,7 @@ def run_translate_pipeline(
                                 category=item_cats[item_key],
                                 preprocessor=preprocessor,
                                 allowed_unchanged=unchanged_allowed,
+                                qa_config=qa_cfg,
                             )
                             if len(new_issues) < len(old_issues):
                                 final_vi = cand_vi
