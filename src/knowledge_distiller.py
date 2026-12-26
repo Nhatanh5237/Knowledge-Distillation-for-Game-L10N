@@ -329,6 +329,29 @@ class KnowledgeDistiller:
         pattern = re.compile(r'(?<!\w)' + re.escape(clean_term) + r'(?!\w)', re.IGNORECASE)
         return sum(1 for line in cleaned_en_lines if pattern.search(line))
 
+    def _term_appears_in_lines(
+        self,
+        term: str,
+        cleaned_en_lines: List[str],
+    ) -> bool:
+        """Kiểm tra thuật ngữ (hoặc dạng số nhiều/sở hữu cách cơ bản) có xuất hiện trong danh sách dòng còn trống hay không."""
+        clean_term = self._normalize_ws(term)
+        if not clean_term or not cleaned_en_lines:
+            return False
+        variants = [clean_term]
+        if len(clean_term) >= 3 and clean_term.isascii() and clean_term[-1].isalpha():
+            low = clean_term.lower()
+            variants.extend([f"{clean_term}'s", f"{clean_term}’s"])
+            if low.endswith(("s", "x", "z", "ch", "sh")):
+                variants.append(f"{clean_term}es")
+            elif len(clean_term) >= 4 and low.endswith("y") and clean_term[-2].lower() not in "aeiou":
+                variants.extend([f"{clean_term[:-1]}ies", f"{clean_term}s"])
+            else:
+                variants.append(f"{clean_term}s")
+        alt = "|".join(re.escape(v) for v in variants)
+        pattern = re.compile(rf'(?<!\w)(?:{alt})(?!\w)', re.IGNORECASE)
+        return any(pattern.search(line) for line in cleaned_en_lines)
+
     def _filter_glossary_suggestions(
         self,
         raw_suggestions: Dict[str, str],
@@ -1198,6 +1221,7 @@ class KnowledgeDistiller:
         max_samples: Optional[int] = 260,
         use_ai_style: Optional[bool] = None,
         min_term_lines: int = 3,
+        untranslated_lines: Optional[List[str]] = None,
     ) -> Dict:
         all_valid_pairs = [{"en": en, "vi": vi} for en, vi, _ in memory_bank]
         learning_bank, filter_stats = self._prepare_learning_bank(memory_bank)
@@ -1259,6 +1283,21 @@ class KnowledgeDistiller:
             min_line_freq=min_term_lines,
             allow_selective_unchanged=from_llm,
         )
+
+        # Chỉ giữ gợi ý glossary còn xuất hiện ở ít nhất 1 dòng chưa dịch (dòng trống) nếu được truyền vào
+        if untranslated_lines is not None:
+            cleaned_untranslated = [self._clean_text(u) for u in untranslated_lines if self._clean_text(u)]
+            before_cnt = len(final_suggested)
+            if not cleaned_untranslated:
+                final_suggested = {}
+            else:
+                final_suggested = {
+                    k: v
+                    for k, v in final_suggested.items()
+                    if self._term_appears_in_lines(k, cleaned_untranslated)
+                }
+            filter_stats["untranslated_lines_checked"] = len(cleaned_untranslated)
+            filter_stats["glossary_dropped_no_empty_lines"] = before_cnt - len(final_suggested)
 
         ai_error = self.last_ai_error if (should_use_ai and not from_llm and self.client is not None) else None
 

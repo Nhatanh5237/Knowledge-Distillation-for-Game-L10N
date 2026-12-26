@@ -14,8 +14,9 @@ __pycache__/
 .Python
 venv/
 env/
-tests/
 .venv/
+.pytest_cache/
+*.tmp
 .ipynb_checkpoints/
 */.ipynb_checkpoints/
 .vscode/

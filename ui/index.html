@@ -448,6 +448,12 @@
     <!-- 3 PIPELINE NOTEBOOKS: TRAIN, MAIN, BENCHMARK -->
     <button id="btnRunTrain" title="Đúc kết từ điển & quy tắc văn phong từ các dòng đã dịch (train.ipynb)">Train</button>
     <button class="run-btn" id="btnRunMain" title="Chạy dịch máy hàng loạt các dòng trống (main.ipynb)">Dịch máy</button>
+    <label style="font-size:12px; display:inline-flex; align-items:center; gap:3px;" title="Xóa bản dịch/checkpoint cũ trong latest/ để dịch lại từ đầu">
+      <input type="checkbox" id="chkResetLatest" /> Dịch mới
+    </label>
+    <label style="font-size:12px; display:inline-flex; align-items:center; gap:3px;" title="Chế độ kiểm thử đối chiếu: tắt chép từ kho mẫu, ẩn đáp án trùng gốc và dịch lại cả dòng đã có Best translation">
+      <input type="checkbox" id="chkEvalBlind" /> Kiểm thử
+    </label>
     <button class="stop-btn" id="btnStopMain" style="display:none;" title="Tạm dừng dịch máy an toàn">Dừng</button>
     <button id="btnRunBenchmark" title="Đánh giá tỷ lệ khớp giữa Best translation & Machine translation (benchmark.ipynb)">Benchmark</button>
 
@@ -558,10 +564,12 @@
       <label><b>glossary.json</b>:</label>
       <textarea id="glossaryEditor"></textarea>
       <label><b>rules.md</b>:</label>
-      <textarea id="rulesEditor" style="height: 150px;"></textarea>
+      <textarea id="rulesEditor" style="height: 130px;"></textarea>
+      <label><b>pack_config.json</b> <span style="font-weight:normal; color:#666;">(cấu hình QA & tuning theo knowledge_pack mới nhất, để trống nếu chưa train)</span>:</label>
+      <textarea id="packConfigEditor" style="height: 115px;"></textarea>
       <div style="display:flex; justify-content:flex-end; gap:8px;">
         <button onclick="closeModal('configModal')">Hủy</button>
-        <button class="primary" id="btnSaveConfig">Lưu Glossary & Rules</button>
+        <button class="primary" id="btnSaveConfig">Lưu Cấu Hình</button>
       </div>
     </div>
   </div>
@@ -901,6 +909,10 @@
 
     document.getElementById("glossaryEditor").value = JSON.stringify(data.glossary || {}, null, 2);
     document.getElementById("rulesEditor").value = data.rules || "";
+    document.getElementById("packConfigEditor").value =
+      data.pack_config && Object.keys(data.pack_config).length
+        ? JSON.stringify(data.pack_config, null, 2)
+        : "";
 
     updateTargetColDropdown();
     renderHeader();
@@ -1573,9 +1585,14 @@
           sugEntries.map(([k, v]) => `<tr><td><b>${escapeHtml(k)}</b></td><td>${escapeHtml(v)}</td></tr>`).join("") +
           `</tbody></table>`;
 
+      const lstats = data.learning_stats || {};
+      const emptyNote = lstats.untranslated_lines_checked !== undefined
+        ? `<div style="font-size:12px; color:#555;">🔎 Đã kiểm tra <b>${lstats.untranslated_lines_checked}</b> dòng trống chưa dịch (lược bỏ <b>${lstats.glossary_dropped_no_empty_lines || 0}</b> thuật ngữ không còn xuất hiện ở dòng trống).</div>`
+        : "";
       document.getElementById("trainResultBody").innerHTML = `
         <div>✅ <b>Đã đóng gói tri thức tại:</b> <code>${escapeHtml(data.pack_dir)}</code></div>
         <div>📚 <b>Số cặp câu mẫu đã học:</b> ${data.sample_count} câu | <b>Glossary thủ công:</b> ${data.manual_glossary_count} từ</div>
+        ${emptyNote}
         <div><b>Thuật ngữ gợi ý (glossary_suggested.json — chỉ tham khảo):</b></div>
         ${sugHtml}
         <div><b>Bản xem trước rules.md sinh tự động:</b></div>
@@ -1620,10 +1637,19 @@
   document.getElementById("btnRunMain").addEventListener("click", async () => {
     try {
       if (state.dirty) await saveCsv(false);
+      const resetLatest = document.getElementById("chkResetLatest").checked;
+      const evalBlind = document.getElementById("chkEvalBlind").checked;
       const data = await apiFetch("/api/translate/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project: state.project, file_rel_path: state.fileRelPath }),
+        body: JSON.stringify({
+          project: state.project,
+          file_rel_path: resetLatest ? null : state.fileRelPath,
+          reset_latest: resetLatest,
+          reuse_exact_matches: !evalBlind,
+          include_human_rows: evalBlind,
+          auto_repair_qa: true,
+        }),
       });
       if (data.status === "started" || data.status === "already_running") {
         startPollingJob();
@@ -1661,7 +1687,10 @@
         const job = await apiFetch(`/api/translate/status?project=${encodeURIComponent(state.project)}`);
         const pct = job.total_lines > 0 ? Math.min(100, Math.round((job.completed_lines / job.total_lines) * 100)) : 0;
         document.getElementById("jobProgressFill").style.width = `${pct}%`;
-        document.getElementById("jobMsg").textContent = `${job.message || ""} (${pct}%)`;
+        const qaSuffix = (job.qa_repaired || job.qa_warnings)
+          ? ` | QA sửa: ${job.qa_repaired || 0}, cảnh báo: ${job.qa_warnings || 0}`
+          : "";
+        document.getElementById("jobMsg").textContent = `${job.message || ""} (${pct}%${qaSuffix})`;
 
         if (job.status === "done" || job.status === "stopped" || job.status === "error" || job.status === "idle") {
           clearInterval(state.pollTimer);
@@ -1872,15 +1901,24 @@
     } catch (err) {
       return alert("Lỗi cú pháp JSON trong glossary.json: " + err.message);
     }
+    let parsedPackCfg = null;
+    const rawPackCfg = document.getElementById("packConfigEditor").value.trim();
+    if (rawPackCfg) {
+      try {
+        parsedPackCfg = JSON.parse(rawPackCfg);
+      } catch (err) {
+        return alert("Lỗi cú pháp JSON trong pack_config.json: " + err.message);
+      }
+    }
     const rules = document.getElementById("rulesEditor").value;
     try {
       await apiFetch("/api/save_config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project: state.project, glossary: parsedGlossary, rules }),
+        body: JSON.stringify({ project: state.project, glossary: parsedGlossary, rules, pack_config: parsedPackCfg }),
       });
       closeModal("configModal");
-      updateStatusBar("✅ Đã cập nhật glossary.json và rules.md");
+      updateStatusBar("✅ Đã cập nhật cấu hình dự án");
     } catch (err) {
       alert("Lỗi khi lưu cấu hình: " + err.message);
     }

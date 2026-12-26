@@ -18,6 +18,7 @@ from src.config import (
     resolve_safe_path,
 )
 from src.pipeline import (
+    resolve_latest_pack_dir,
     run_benchmark_pipeline,
     run_train_pipeline,
     run_translate_pipeline,
@@ -53,12 +54,17 @@ class SaveConfigRequest(BaseModel):
     project: str
     glossary: Dict[str, str]
     rules: str
+    pack_config: Optional[Dict[str, Any]] = None
 
 
 class RunPipelineRequest(BaseModel):
     project: str
     file_rel_path: Optional[str] = None
     use_ai_style: bool = True
+    reset_latest: bool = False
+    reuse_exact_matches: bool = True
+    include_human_rows: bool = False
+    auto_repair_qa: bool = True
 
 
 def _resolve_project(project_name: str) -> ProjectConfig:
@@ -148,7 +154,7 @@ def load_csv(project: str, file_rel_path: Optional[str] = None):
     target_rel = file_rel_path or files[0]["rel_path"]
     abs_path = _validate_rel_path(target_rel)
 
-    df = pd.read_csv(abs_path, encoding="utf-8-sig").fillna("")
+    df = pd.read_csv(abs_path, encoding="utf-8-sig", dtype=str, keep_default_na=False).fillna("")
 
     src_col = proj.columns.get("source", "TIẾNG ANH")
     mac_col = proj.columns.get("machine", "DỊCH MÁY")
@@ -187,6 +193,16 @@ def load_csv(project: str, file_rel_path: Optional[str] = None):
         with open(proj.rules_path, "r", encoding="utf-8") as f:
             rules = f.read()
 
+    pack_dir = resolve_latest_pack_dir(proj)
+    pack_config: Dict[str, Any] = {}
+    if pack_dir:
+        pack_cfg_path = os.path.join(pack_dir, "pack_config.json")
+        if os.path.isfile(pack_cfg_path):
+            with open(pack_cfg_path, "r", encoding="utf-8") as f:
+                loaded_pcfg = json.load(f)
+                if isinstance(loaded_pcfg, dict):
+                    pack_config = loaded_pcfg
+
     return {
         "file_rel_path": target_rel,
         "columns": display_columns,
@@ -201,6 +217,8 @@ def load_csv(project: str, file_rel_path: Optional[str] = None):
         "rows": df.to_dict(orient="records"),
         "glossary": glossary,
         "rules": rules,
+        "pack_config": pack_config,
+        "pack_dir": os.path.relpath(pack_dir, BASE_DIR) if pack_dir else "",
     }
 
 
@@ -268,7 +286,15 @@ def save_config(req: SaveConfigRequest):
         json.dump(req.glossary, f, ensure_ascii=False, indent=2)
     with open(proj.rules_path, "w", encoding="utf-8") as f:
         f.write(req.rules)
-    return {"status": "ok"}
+
+    pack_config_saved = False
+    if req.pack_config is not None:
+        pack_dir = resolve_latest_pack_dir(proj)
+        if pack_dir and os.path.isdir(pack_dir):
+            with open(os.path.join(pack_dir, "pack_config.json"), "w", encoding="utf-8") as f:
+                json.dump(req.pack_config, f, ensure_ascii=False, indent=2)
+            pack_config_saved = True
+    return {"status": "ok", "pack_config_saved": pack_config_saved}
 
 
 # =========================================================================
@@ -297,6 +323,7 @@ def run_train(req: RunPipelineRequest):
         "status": result["status"],
         "pack_dir": result["pack_dir"],
         "sample_count": result["sample_count"],
+        "learning_stats": result.get("learning_stats", {}),
         "manual_glossary_count": result["manual_glossary_count"],
         "suggested_glossary": result["suggested_glossary"],
         "rules_preview": result["rules_preview"],
@@ -313,7 +340,14 @@ def _update_job(project_name: str, **updates):
             job.update(updates)
 
 
-def _translation_worker(project_name: str, file_rel_path: Optional[str]):
+def _translation_worker(
+    project_name: str,
+    file_rel_path: Optional[str],
+    reset_latest: bool = False,
+    reuse_exact_matches: bool = True,
+    include_human_rows: bool = False,
+    auto_repair_qa: bool = True,
+):
     try:
         proj = _resolve_project(project_name)
 
@@ -325,6 +359,7 @@ def _translation_worker(project_name: str, file_rel_path: Optional[str]):
                     total_lines=event["total_lines"],
                     total_batches=event["total_batches"],
                     pack_used=event["pack_used"],
+                    reused_from_memory=event.get("reused_from_memory", 0),
                 )
             elif phase == "batch_start":
                 _update_job(
@@ -337,6 +372,8 @@ def _translation_worker(project_name: str, file_rel_path: Optional[str]):
                     project_name,
                     completed_lines=event["completed_lines"],
                     tag_warnings=event["tag_warnings"],
+                    qa_warnings=event.get("qa_warnings", 0),
+                    qa_repaired=event.get("qa_repaired", 0),
                     empty_responses=event["empty_responses"],
                 )
 
@@ -350,6 +387,10 @@ def _translation_worker(project_name: str, file_rel_path: Optional[str]):
             file_rel_path=file_rel_path,
             progress_callback=_on_progress,
             stop_check=_should_stop,
+            reset_latest=reset_latest,
+            reuse_exact_matches=reuse_exact_matches,
+            include_human_rows=include_human_rows,
+            auto_repair_qa=auto_repair_qa,
         )
         _update_job(
             project_name,
@@ -358,6 +399,9 @@ def _translation_worker(project_name: str, file_rel_path: Optional[str]):
             total_lines=result["total_lines"],
             total_batches=result["total_batches"],
             tag_warnings=result.get("tag_warnings", 0),
+            qa_warnings=result.get("qa_warnings", 0),
+            qa_repaired=result.get("qa_repaired", 0),
+            reused_from_memory=result.get("reused_from_memory", 0),
             empty_responses=result.get("empty_responses", 0),
             output_rel_path=result.get("output_rel_path", ""),
             message=result["message"],
@@ -389,13 +433,27 @@ def start_translation(req: RunPipelineRequest):
             "current_batch": 0,
             "total_batches": 0,
             "tag_warnings": 0,
+            "qa_warnings": 0,
+            "qa_repaired": 0,
+            "reused_from_memory": 0,
             "empty_responses": 0,
             "message": "Đang khởi tạo bộ nhớ tri thức và chia lô động...",
             "output_rel_path": "",
         }
         job_snapshot = dict(TRANSLATION_JOBS[req.project])
 
-    t = threading.Thread(target=_translation_worker, args=(req.project, req.file_rel_path), daemon=True)
+    t = threading.Thread(
+        target=_translation_worker,
+        args=(
+            req.project,
+            req.file_rel_path,
+            req.reset_latest,
+            req.reuse_exact_matches,
+            req.include_human_rows,
+            req.auto_repair_qa,
+        ),
+        daemon=True,
+    )
     t.start()
     return {"status": "started", "job": job_snapshot}
 

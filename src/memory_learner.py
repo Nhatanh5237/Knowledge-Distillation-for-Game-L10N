@@ -151,6 +151,8 @@ class MultiGameMemoryLearner:
         return stripped if stripped else str(text).strip()
 
     def _ensure_tfidf_index(self, memory_bank: List[Tuple[str, str, set]]):
+        if not memory_bank:
+            return
         if self._cached_bank is memory_bank and self._cached_len == len(memory_bank) and self._tfidf_matrix is not None:
             return
 
@@ -173,10 +175,16 @@ class MultiGameMemoryLearner:
                     sublinear_tf=True,
                     lowercase=True,
                 )
-                self._tfidf_matrix = word_vec.fit_transform(mem_texts)
-                self._char_matrix = char_vec.fit_transform(mem_texts)
-                self._vectorizer = word_vec
-                self._char_vectorizer = char_vec
+                try:
+                    self._tfidf_matrix = word_vec.fit_transform(mem_texts)
+                    self._char_matrix = char_vec.fit_transform(mem_texts)
+                    self._vectorizer = word_vec
+                    self._char_vectorizer = char_vec
+                except ValueError:
+                    self._tfidf_matrix = None
+                    self._char_matrix = None
+                    self._vectorizer = None
+                    self._char_vectorizer = None
                 self._bank_lengths = [max(1, len(t.split())) for t in mem_texts]
                 self._cached_hash = bank_hash
 
@@ -189,14 +197,17 @@ class MultiGameMemoryLearner:
         memory_bank: List[Tuple[str, str, set]],
         top_k: int = 5,
         min_sim: float = 0.18,
+        exclude_sources: Optional[set] = None,
         client=None  # Giữ tham số tương thích ngược, không gọi API
     ) -> List[Dict[str, str]]:
         """
         Truy xuất tối đa Top-K câu mẫu thực sự liên quan bằng Hybrid TF-IDF (Word 1-2 gram + Char 3-5 gram)
-        kèm ngưỡng min_sim để tránh nhồi mẫu nhiễu khi gặp câu mới hoàn toàn.
+        kèm ngưỡng min_sim và exclude_sources để không rò rỉ đáp án khi dịch kiểm thử độc lập.
         """
         if not memory_bank or not batch_en_texts or top_k <= 0:
             return []
+
+        excluded_set = {str(s).strip() for s in (exclude_sources or set()) if str(s).strip()}
 
         unique_queries = list(dict.fromkeys(
             self._clean_for_tfidf(t) for t in batch_en_texts if str(t).strip()
@@ -206,6 +217,8 @@ class MultiGameMemoryLearner:
             return []
 
         self._ensure_tfidf_index(memory_bank)
+        if self._tfidf_matrix is None or self._vectorizer is None or self._char_vectorizer is None:
+            return []
         q_word = self._vectorizer.transform(unique_queries)
         q_char = self._char_vectorizer.transform(unique_queries)
         word_sim_mat = cosine_similarity(q_word, self._tfidf_matrix)
@@ -220,6 +233,8 @@ class MultiGameMemoryLearner:
             sims = sim_matrix[q_idx]
             candidates = []
             for mem_idx, sim in enumerate(sims):
+                if excluded_set and str(memory_bank[mem_idx][0]).strip() in excluded_set:
+                    continue
                 sim_val = float(sim)
                 if sim_val < min_sim:
                     continue

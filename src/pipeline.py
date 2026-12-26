@@ -49,7 +49,7 @@ def normalize_dataframe_columns(df: pd.DataFrame, proj: ProjectConfig) -> pd.Dat
     hum_col = proj.columns["human"]
     mac_col = proj.columns["machine"]
 
-    df = df.fillna("")
+    df = df.astype("object").fillna("")
     pairs = [
         ("Original Text", src_col),
         ("Best translation", hum_col),
@@ -85,7 +85,7 @@ def run_train_pipeline(
     machine_col = proj.columns["machine"]
 
     target_csv = _resolve_csv_path(proj, file_rel_path)
-    df_done = pd.read_csv(target_csv, encoding="utf-8-sig")
+    df_done = pd.read_csv(target_csv, encoding="utf-8-sig", dtype=str, keep_default_na=False)
     df_done = normalize_dataframe_columns(df_done, proj)
 
     preprocessor = UniversalTextPreprocessor(proj.tags_path)
@@ -96,6 +96,13 @@ def run_train_pipeline(
     completed_memory = learner.build_memory_bank(df_done, src_col, target_col)
     if not completed_memory:
         raise ValueError("Chưa có cặp câu dịch tay nào ở cột Best translation (TIẾNG VIỆT) để huấn luyện!")
+
+    untranslated_lines = [
+        str(df_done.at[idx, src_col])
+        for idx in df_done.index
+        if str(df_done.at[idx, target_col]).strip() == ""
+        and preprocessor.has_translatable_text(str(df_done.at[idx, src_col]))
+    ]
 
     metrics = postprocessor.evaluate_alignment(
         df_done,
@@ -109,6 +116,7 @@ def run_train_pipeline(
         existing_glossary=learner.glossary,
         alignment_metrics=metrics,
         use_ai_style=use_ai_style,
+        untranslated_lines=untranslated_lines,
     )
 
     if use_ai_style and knowledge_pack.get("ai_error"):
@@ -183,6 +191,7 @@ def run_translate_pipeline(
     dedupe_identical_lines: bool = True,
     reset_latest: bool = False,
     auto_repair_qa: bool = True,
+    include_human_rows: bool = False,
 ) -> Dict[str, Any]:
     """
     Chạy quy trình dịch máy theo lô động, song song theo phân đoạn, có checkpoint và khôi phục tag đồng nhất.
@@ -190,7 +199,10 @@ def run_translate_pipeline(
     - Các lô liên tiếp được gom thành phân đoạn; mỗi phân đoạn dịch tuần tự trong 1 luồng (dòng đầu lô sau vẫn
       thấy bản dịch của lô trước), các phân đoạn chạy song song.
     - reuse_exact_matches: dòng có nguồn trùng khớp tuyệt đối với cặp đã dịch tay nhất quán trong kho tri thức
-      được điền thẳng, không gọi API.
+      được điền thẳng, không gọi API. Khi đặt False (chế độ kiểm thử), hệ thống cũng tự ẩn các cặp trùng gốc
+      khỏi human_style_examples & ngữ cảnh trước đó để AI dịch độc lập hoàn toàn.
+    - include_human_rows: khi True, dịch cả những dòng vốn đã có sẵn bản dịch tay (ghi vào cột DỊCH MÁY, giữ nguyên
+      cột TIẾNG VIỆT để tiện đối chiếu chất lượng).
     - dedupe_identical_lines: các dòng nguồn giống hệt nhau chỉ dịch 1 lần rồi chép sang các dòng còn lại.
     - reset_latest: xóa sạch file trong latest/ (trước khi chọn nguồn) để dịch lại từ đầu từ file nguồn gốc.
     - auto_repair_qa: tự động gọi 1 lượt hiệu đính có mục tiêu cho các dòng vi phạm QA (sai glossary, sót EN,
@@ -227,7 +239,7 @@ def run_translate_pipeline(
     else:
         source_csv = proj.input_csv_path
 
-    df = pd.read_csv(source_csv, encoding="utf-8-sig")
+    df = pd.read_csv(source_csv, encoding="utf-8-sig", dtype=str, keep_default_na=False)
     df = normalize_dataframe_columns(df, proj)
 
     memory_bank = learner.build_memory_bank(df, src_col, human_col)
@@ -275,17 +287,23 @@ def run_translate_pipeline(
         if has_machine_tpp:
             df.at[idx, "Machine translation"] = value
 
+    eval_blind_mode = not reuse_exact_matches
+
     # Giữ nguyên các dòng chỉ có tag, số hoặc ký tự đặc biệt (không gọi API)
     for idx in df.index:
         en_val = str(df.at[idx, src_col])
-        if str(df.at[idx, human_col]).strip() == "" and str(df.at[idx, machine_col]).strip() == "":
+        hum_empty = str(df.at[idx, human_col]).strip() == ""
+        if (include_human_rows or hum_empty) and str(df.at[idx, machine_col]).strip() == "":
             if not preprocessor.has_translatable_text(en_val):
                 _set_machine(idx, en_val)
 
-    target_indices = df[
-        (df[human_col].str.strip() == "") &
-        (df[machine_col].str.strip() == "")
-    ].index.tolist()
+    if include_human_rows:
+        target_indices = df[df[machine_col].str.strip() == ""].index.tolist()
+    else:
+        target_indices = df[
+            (df[human_col].str.strip() == "") &
+            (df[machine_col].str.strip() == "")
+        ].index.tolist()
 
     # Dùng lại bản dịch tay khớp tuyệt đối (chỉ khi câu đó có đúng 1 nghĩa nhất quán trong kho mẫu).
     reused_from_memory = 0
@@ -356,6 +374,8 @@ def run_translate_pipeline(
         "reused_from_memory": reused_from_memory,
         "duplicate_lines_merged": duplicate_lines_merged,
         "cleared_latest_count": cleared_latest_count,
+        "eval_blind_mode": eval_blind_mode,
+        "include_human_rows": include_human_rows,
         "workers": workers,
     })
 
@@ -395,7 +415,8 @@ def run_translate_pipeline(
         overlay: Dict[int, str] = {}      # idx -> bản dịch mới, để ctx_before thấy kết quả lô trước trong cùng phân đoạn
         stop_evt = threading.Event()
         cpu_lock = threading.RLock()
-        learner._ensure_tfidf_index(memory_bank)
+        if memory_bank:
+            learner._ensure_tfidf_index(memory_bank)
 
         def _ref(i: int) -> str:
             if i in overlay:
@@ -403,6 +424,8 @@ def run_translate_pipeline(
             lid = leader_of.get(i)
             if lid is not None and lid in overlay:
                 return overlay[lid]
+            if eval_blind_mode:
+                return str(mac_l[i]).strip()
             return str(hum_l[i]).strip() or str(mac_l[i]).strip()
 
         ex_top_k = max(1, int(translation_tuning.get("example_top_k", 5)))
@@ -433,7 +456,11 @@ def run_translate_pipeline(
                     batch_payload.append({"id": item_key, "cat": cat, "text": masked_en})
 
                 raw_style_examples = learner.retrieve_style_examples(
-                    batch_en_raw, memory_bank, top_k=ex_top_k, min_sim=ex_min_sim
+                    batch_en_raw,
+                    memory_bank,
+                    top_k=ex_top_k,
+                    min_sim=ex_min_sim,
+                    exclude_sources=set(batch_en_raw) if eval_blind_mode else None,
                 )
                 style_examples = []
                 for ex in raw_style_examples:
@@ -457,13 +484,13 @@ def run_translate_pipeline(
                     m_next, _ = preprocessor.mask_tags(str(src_l[i]), preserve_semantic=True)
                     ctx_after.append(m_next)
 
-            def _call(items):
+            def _call(items, meta_override=None):
                 return core.translate_batch(
                     batch_items=items,
                     style_examples=style_examples,
                     matched_glossary=matched_glossary,
                     rules_text=learner.rules_text,
-                    project_meta=runtime_meta,
+                    project_meta=meta_override or runtime_meta,
                     previous_translated=ctx_before,
                     next_sources=ctx_after,
                 )
@@ -472,7 +499,14 @@ def run_translate_pipeline(
             missing_items = [it for it in batch_payload if not translated_map.get(it["id"])]
             if missing_items and not stop_evt.is_set():
                 try:
-                    translated_map.update(_call(missing_items))
+                    retry_meta = runtime_meta
+                    if len(missing_items) == 1 and missing_items[0].get("cat") in {"Lore", "Dialogue"}:
+                        # Hạ dự phòng từ text/plain về JSON mode nếu dòng văn bản dài bị rỗng
+                        retry_meta = {
+                            **runtime_meta,
+                            "_translation_tuning": {**translation_tuning, "single_long_prose_min_words": 10**9},
+                        }
+                    translated_map.update(_call(missing_items, meta_override=retry_meta))
                 except Exception as e:
                     if is_auth_error(e):
                         raise
@@ -731,7 +765,7 @@ def run_benchmark_pipeline(
     mac_col = proj.columns["machine"]
 
     target_csv = _resolve_csv_path(proj, file_rel_path)
-    df_raw = pd.read_csv(target_csv, encoding="utf-8-sig")
+    df_raw = pd.read_csv(target_csv, encoding="utf-8-sig", dtype=str, keep_default_na=False)
     df_raw = normalize_dataframe_columns(df_raw, proj)
 
     for col in [src_col, hum_col, mac_col]:
@@ -739,11 +773,36 @@ def run_benchmark_pipeline(
 
     preprocessor = UniversalTextPreprocessor(proj.tags_path)
 
+    # Nạp tham chiếu từ knowledge_pack nếu cột Dịch Tay trong CSV bị để trống khi kiểm thử từ đầu
+    pack_human_map: Dict[str, str] = {}
+    latest_pack_dir = resolve_latest_pack_dir(proj)
+    if latest_pack_dir:
+        full_jsons = glob.glob(os.path.join(latest_pack_dir, "*_knowledge_full.json"))
+        if full_jsons:
+            with open(full_jsons[0], "r", encoding="utf-8") as f:
+                pdata = json.load(f)
+                variants: Dict[str, set] = {}
+                first_vi: Dict[str, str] = {}
+                for pair in pdata.get("golden_few_shot_pairs", []):
+                    en_p = str(pair.get("en", "")).strip()
+                    vi_p = str(pair.get("vi", "")).strip()
+                    if en_p and vi_p:
+                        variants.setdefault(en_p, set()).add(vi_p)
+                        first_vi.setdefault(en_p, vi_p)
+                pack_human_map = {k: first_vi[k] for k, vs in variants.items() if len(vs) == 1}
+
     paired_rows = []
+    pack_reference_used = 0
     for idx, row in df_raw.iterrows():
         hu_txt = row[hum_col]
         ma_txt = row[mac_col]
-        if hu_txt and hu_txt.lower() != "nan" and ma_txt and ma_txt.lower() != "nan":
+        hu_valid = bool(hu_txt and hu_txt.lower() != "nan")
+        ma_valid = bool(ma_txt and ma_txt.lower() != "nan")
+        if not hu_valid and ma_valid and row[src_col] in pack_human_map:
+            hu_txt = pack_human_map[row[src_col]]
+            hu_valid = True
+            pack_reference_used += 1
+        if hu_valid and ma_valid:
             sim = round(fuzz.ratio(hu_txt, ma_txt), 2)
             clean_sim = round(fuzz.ratio(preprocessor.strip_tags(hu_txt), preprocessor.strip_tags(ma_txt)), 2)
             wc = preprocessor.count_words(hu_txt)
@@ -799,6 +858,7 @@ def run_benchmark_pipeline(
         "timestamp": ts,
         "total_rows": total_rows,
         "paired_count": paired_count,
+        "pack_reference_used": pack_reference_used,
         "exact_count": exact_count,
         "exact_rate": exact_rate,
         "avg_sim": avg_sim,
