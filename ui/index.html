@@ -1591,7 +1591,7 @@
         : "";
       document.getElementById("trainResultBody").innerHTML = `
         <div>✅ <b>Đã đóng gói tri thức tại:</b> <code>${escapeHtml(data.pack_dir)}</code></div>
-        <div>📚 <b>Số cặp câu mẫu đã học:</b> ${data.sample_count} câu | <b>Glossary thủ công:</b> ${data.manual_glossary_count} từ</div>
+        <div>📚 <b>Số cặp câu:</b> Nạp ${data.sample_count} dòng | Học ${lstats.learning_pairs_used ?? data.sample_count} cặp | Kho mẫu JSON ${data.few_shot_count ?? data.sample_count} cặp | <b>Glossary thủ công:</b> ${data.manual_glossary_count} từ</div>
         ${emptyNote}
         <div><b>Thuật ngữ gợi ý (glossary_suggested.json — chỉ tham khảo):</b></div>
         ${sugHtml}

@@ -140,9 +140,11 @@ class TestCoreModules(unittest.TestCase):
         self.assertEqual(lstats["skipped_unchanged_lines"], 2)
         self.assertEqual(lstats["skipped_duplicate_lines"], 3)
 
-        # Offline mode vẫn giữ golden_few_shot_pairs đầy đủ cho Main, nhưng không lấy Once Key hay Save
+        # Offline mode khử trùng lặp y hệt cho golden_few_shot_pairs nhưng vẫn giữ EN==VI cho Main/Benchmark, đồng thời không lấy Once Key hay Save vào glossary học
         pack = distiller.distill_learned_knowledge("Demo", bank, existing_glossary={}, use_ai_style=False)
-        self.assertEqual(len(pack["golden_few_shot_pairs"]), len(bank))
+        self.assertEqual(len(pack["golden_few_shot_pairs"]), len(bank) - 3)
+        self.assertEqual(pack["learning_stats"]["skipped_few_shot_duplicate_lines"], 3)
+        self.assertTrue(any(p["en"] == "Save" for p in pack["golden_few_shot_pairs"]))
         self.assertIn("Blood Vial", pack["suggested_glossary_for_review"])
         self.assertNotIn("Once Key", pack["suggested_glossary_for_review"])
         self.assertNotIn("Save", pack["suggested_glossary_for_review"])
@@ -993,6 +995,48 @@ class TestApiAndPipeline(unittest.TestCase):
 
         self.assertEqual(res["completed_lines"], 1)
         self.assertEqual(call_tunings, [38, 10**9])
+
+    def test_few_shot_excludes_overly_long_lines(self):
+        prep = UniversalTextPreprocessor()
+        distiller = KnowledgeDistiller(api_key="", use_ai_style=False, preprocessor=prep)
+
+        short_en = "Open the reactor door gently."
+        short_vi = "Mở nhẹ cánh cửa lò phản ứng."
+        over_400_words_en = " ".join(["word"] * 405)
+        over_400_words_vi = " ".join(["từ"] * 405)
+        over_2000_chars_en = "longtoken " * 210  # ~2100 ký tự nhưng chỉ 210 từ
+
+        bank = [
+            (short_en, short_vi, set(short_en.lower().split())),
+            (short_en, short_vi, set(short_en.lower().split())),  # trùng y hệt -> loại khỏi JSON mẫu
+            ("<color=red>100%</color>", "<color=red>100%</color>", {"100"}),  # chỉ tag/số -> loại
+            (over_400_words_en, over_400_words_vi, {"word"}),
+            (over_2000_chars_en.strip(), "Bản dịch ngắn vừa", {"longtoken"}),
+        ]
+
+        pack = distiller.distill_learned_knowledge("CapDemo", bank, existing_glossary={}, use_ai_style=False)
+        self.assertEqual(len(pack["golden_few_shot_pairs"]), 1)
+        self.assertEqual(pack["golden_few_shot_pairs"][0]["en"], short_en)
+        self.assertEqual(pack["learning_stats"]["skipped_few_shot_duplicate_lines"], 1)
+        self.assertEqual(pack["learning_stats"]["skipped_few_shot_non_translatable"], 1)
+        self.assertEqual(pack["learning_stats"]["skipped_long_few_shot_pairs"], 2)
+
+        pcfg = distiller.build_pack_config("CapDemo", pack)
+        self.assertEqual(pcfg["translation_tuning"]["max_example_words"], 400)
+        self.assertEqual(pcfg["translation_tuning"]["max_example_chars"], 2000)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            learner = MultiGameMemoryLearner(tmpdir, tmpdir, preprocessor=prep)
+            res_ex = learner.retrieve_style_examples(
+                ["Open the reactor door carefully", "longtoken word"],
+                bank,
+                top_k=5,
+                min_sim=0.10,
+            )
+            sources = [x["source"] for x in res_ex]
+            self.assertIn(short_en, sources)
+            self.assertNotIn(over_400_words_en, sources)
+            self.assertNotIn(over_2000_chars_en.strip(), sources)
 
 
 if __name__ == "__main__":

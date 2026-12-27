@@ -266,6 +266,46 @@ class KnowledgeDistiller:
             return True
         return False
 
+    def _prepare_few_shot_pairs(
+        self,
+        memory_bank: List[Tuple[str, str, set]],
+        max_words: int = 400,
+        max_chars: int = 2000,
+    ) -> Tuple[List[Dict[str, str]], Dict[str, int]]:
+        """
+        Lọc kho câu mẫu (golden_few_shot_pairs) cho Translation Memory & Benchmark:
+        - Bỏ dòng chỉ có tag/số/ký tự đặc biệt (không có chữ cái).
+        - Bỏ các cặp (en, vi) trùng lặp hoàn toàn để giảm phình file JSON, nhưng vẫn giữ bản khác tag/EN==VI.
+        - Bỏ các cặp quá dài vượt ngưỡng max_words / max_chars.
+        """
+        pairs: List[Dict[str, str]] = []
+        seen_raw_pairs = set()
+        skipped_non_translatable = 0
+        skipped_duplicates = 0
+        skipped_long = 0
+
+        for en, vi, _ in memory_bank:
+            en_s = str(en).strip()
+            vi_s = str(vi).strip()
+            if not en_s or not vi_s or not self.preprocessor.has_translatable_text(en_s):
+                skipped_non_translatable += 1
+                continue
+            pair_key = (en_s, vi_s)
+            if pair_key in seen_raw_pairs:
+                skipped_duplicates += 1
+                continue
+            seen_raw_pairs.add(pair_key)
+            if not self._is_within_few_shot_limits(en_s, vi_s, max_words=max_words, max_chars=max_chars):
+                skipped_long += 1
+                continue
+            pairs.append({"en": en_s, "vi": vi_s})
+
+        return pairs, {
+            "skipped_few_shot_non_translatable": skipped_non_translatable,
+            "skipped_few_shot_duplicate_lines": skipped_duplicates,
+            "skipped_long_few_shot_pairs": skipped_long,
+        }
+
     def _prepare_learning_bank(
         self,
         memory_bank: List[Tuple[str, str, set]],
@@ -566,13 +606,31 @@ class KnowledgeDistiller:
             return list(items)
         return [items[i * n // k] for i in range(k)]
 
+    def _is_within_few_shot_limits(
+        self,
+        en: str,
+        vi: str,
+        max_words: int = 400,
+        max_chars: int = 2000,
+    ) -> bool:
+        """Kiểm tra cặp câu ví dụ không vượt quá ngưỡng từ hoặc ký tự."""
+        en_s = "" if en is None else str(en)
+        vi_s = "" if vi is None else str(vi)
+        if len(en_s) > max_chars or len(vi_s) > max_chars:
+            return False
+        en_wc = len(self._clean_text(en_s).split())
+        vi_wc = len(self._clean_text(vi_s).split())
+        return en_wc <= max_words and vi_wc <= max_words
+
     def _collect_stratified_pairs_for_llm(
         self,
         memory_bank: List[Tuple[str, str, set]],
         candidate_terms: List[str],
-        max_pairs: int = 260
+        max_pairs: int = 260,
+        max_words: int = 400,
+        max_chars: int = 2000,
     ) -> List[Dict[str, str]]:
-        """Lấy mẫu phân tầng giàu độ bao phủ: thuật ngữ, câu có tag, UI, Item/Skill, Dialogue, Lore."""
+        """Lấy mẫu phân tầng giàu độ bao phủ: thuật ngữ, câu có tag, UI, Item/Skill, Dialogue, Lore (bỏ dòng >400 từ / >2000 ký tự)."""
         selected = []
         seen_en = set()
 
@@ -582,6 +640,8 @@ class KnowledgeDistiller:
             term_re = re.compile(r'(?<!\w)' + re.escape(term) + r'(?!\w)', re.IGNORECASE)
             for en, vi, _ in memory_bank:
                 if en not in seen_en and term_re.search(self._clean_text(en)):
+                    if not self._is_within_few_shot_limits(en, vi, max_words=max_words, max_chars=max_chars):
+                        continue
                     clean_en = self._clean_text(en)
                     clean_vi = self._clean_text(vi)
                     if 2 <= len(clean_en.split()) <= 55:
@@ -598,7 +658,10 @@ class KnowledgeDistiller:
         # 2. Lấy thêm mẫu chứa thẻ định dạng/biến số (rải đều trên toàn bộ memory_bank)
         tagged_items = [
             (en, vi) for en, vi, _ in memory_bank
-            if en not in seen_en and self.tag_regex.search(en) and len(self._clean_text(en).split()) >= 3
+            if en not in seen_en
+            and self.tag_regex.search(en)
+            and len(self._clean_text(en).split()) >= 3
+            and self._is_within_few_shot_limits(en, vi, max_words=max_words, max_chars=max_chars)
         ]
         tagged_limit = min(20, max(1, int(max_pairs * 0.08)))
         for en, vi in self._even_pick(tagged_items, tagged_limit):
@@ -620,6 +683,8 @@ class KnowledgeDistiller:
         }
         for en, vi, _ in memory_bank:
             if en in seen_en:
+                continue
+            if not self._is_within_few_shot_limits(en, vi, max_words=max_words, max_chars=max_chars):
                 continue
             clean_en = self._clean_text(en)
             clean_vi = self._clean_text(vi)
@@ -1222,9 +1287,16 @@ class KnowledgeDistiller:
         use_ai_style: Optional[bool] = None,
         min_term_lines: int = 3,
         untranslated_lines: Optional[List[str]] = None,
+        max_few_shot_words: int = 400,
+        max_few_shot_chars: int = 2000,
     ) -> Dict:
-        all_valid_pairs = [{"en": en, "vi": vi} for en, vi, _ in memory_bank]
+        all_valid_pairs, few_shot_stats = self._prepare_few_shot_pairs(
+            memory_bank,
+            max_words=max_few_shot_words,
+            max_chars=max_few_shot_chars,
+        )
         learning_bank, filter_stats = self._prepare_learning_bank(memory_bank)
+        filter_stats.update(few_shot_stats)
 
         if not learning_bank:
             return {
@@ -1338,6 +1410,8 @@ class KnowledgeDistiller:
                 "single_long_prose_min_words": 38,
                 "example_top_k": 5,
                 "example_min_sim": 0.18,
+                "max_example_words": 400,
+                "max_example_chars": 2000,
             },
             "capitalization_summary": {
                 "title_case_ratio": cap.get("title_case_ratio", 1.0),

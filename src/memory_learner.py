@@ -38,6 +38,7 @@ class MultiGameMemoryLearner:
         self._tfidf_matrix = None
         self._char_matrix = None
         self._bank_lengths: List[int] = []
+        self._bank_size_stats: List[Tuple[int, int, int, int]] = []
         self._cached_bank: Optional[list] = None
         self._cached_len: int = -1
         self._index_lock = threading.Lock()
@@ -186,6 +187,15 @@ class MultiGameMemoryLearner:
                     self._vectorizer = None
                     self._char_vectorizer = None
                 self._bank_lengths = [max(1, len(t.split())) for t in mem_texts]
+                self._bank_size_stats = [
+                    (
+                        len(str(m[0])),
+                        len(str(m[1])),
+                        self.preprocessor.count_words(str(m[0])),
+                        self.preprocessor.count_words(str(m[1])),
+                    )
+                    for m in memory_bank
+                ]
                 self._cached_hash = bank_hash
 
             self._cached_bank = memory_bank
@@ -198,11 +208,14 @@ class MultiGameMemoryLearner:
         top_k: int = 5,
         min_sim: float = 0.18,
         exclude_sources: Optional[set] = None,
+        max_example_words: int = 400,
+        max_example_chars: int = 2000,
         client=None  # Giữ tham số tương thích ngược, không gọi API
     ) -> List[Dict[str, str]]:
         """
-        Truy xuất tối đa Top-K câu mẫu thực sự liên quan bằng Hybrid TF-IDF (Word 1-2 gram + Char 3-5 gram)
-        kèm ngưỡng min_sim và exclude_sources để không rò rỉ đáp án khi dịch kiểm thử độc lập.
+        Truy xuất tối đa Top-K câu mẫu thực sự liên quan bằng Hybrid TF-IDF (Word 1-2 gram + Char 3-5 gram),
+        loại bỏ câu vượt quá max_example_words (400 từ) hoặc max_example_chars (2000 ký tự),
+        và tôn trọng ngưỡng min_sim + exclude_sources.
         """
         if not memory_bank or not batch_en_texts or top_k <= 0:
             return []
@@ -235,6 +248,12 @@ class MultiGameMemoryLearner:
             for mem_idx, sim in enumerate(sims):
                 if excluded_set and str(memory_bank[mem_idx][0]).strip() in excluded_set:
                     continue
+                if mem_idx < len(self._bank_size_stats):
+                    en_c, vi_c, en_w, vi_w = self._bank_size_stats[mem_idx]
+                    if (max_example_words > 0 and (en_w > max_example_words or vi_w > max_example_words)) or (
+                        max_example_chars > 0 and (en_c > max_example_chars or vi_c > max_example_chars)
+                    ):
+                        continue
                 sim_val = float(sim)
                 if sim_val < min_sim:
                     continue

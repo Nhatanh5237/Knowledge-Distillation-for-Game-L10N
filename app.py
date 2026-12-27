@@ -323,6 +323,7 @@ def run_train(req: RunPipelineRequest):
         "status": result["status"],
         "pack_dir": result["pack_dir"],
         "sample_count": result["sample_count"],
+        "few_shot_count": result.get("few_shot_count", result["sample_count"]),
         "learning_stats": result.get("learning_stats", {}),
         "manual_glossary_count": result["manual_glossary_count"],
         "suggested_glossary": result["suggested_glossary"],

@@ -156,6 +156,7 @@ def run_train_pipeline(
         "pack_config_path": pack_cfg_path,
         "source_csv": os.path.basename(target_csv),
         "sample_count": len(completed_memory),
+        "few_shot_count": len(knowledge_pack.get("golden_few_shot_pairs", [])),
         "learning_stats": knowledge_pack.get("learning_stats", {}),
         "manual_glossary_count": len(knowledge_pack.get("manual_glossary", {})),
         "suggested_glossary": suggested,
@@ -430,6 +431,8 @@ def run_translate_pipeline(
 
         ex_top_k = max(1, int(translation_tuning.get("example_top_k", 5)))
         ex_min_sim = float(translation_tuning.get("example_min_sim", 0.18))
+        ex_max_words = max(1, int(translation_tuning.get("max_example_words", 400)))
+        ex_max_chars = max(1, int(translation_tuning.get("max_example_chars", 2000)))
         strip_halluc_tags = bool(qa_cfg.get("strip_hallucinated_tags", True))
         runtime_meta = dict(proj.meta or {})
         if translation_tuning:
@@ -461,6 +464,8 @@ def run_translate_pipeline(
                     top_k=ex_top_k,
                     min_sim=ex_min_sim,
                     exclude_sources=set(batch_en_raw) if eval_blind_mode else None,
+                    max_example_words=ex_max_words,
+                    max_example_chars=ex_max_chars,
                 )
                 style_examples = []
                 for ex in raw_style_examples:
