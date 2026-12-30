@@ -145,7 +145,7 @@ class TextPostprocessor:
             return tgt[:-1].rstrip()
         return translated_text
 
-    def validate_translation(
+    def validate_translation_tiered(
         self,
         source_text: str,
         translated_text: str,
@@ -155,14 +155,11 @@ class TextPostprocessor:
         preprocessor: Optional[UniversalTextPreprocessor] = None,
         allowed_unchanged: Optional[set] = None,
         qa_config: Optional[Dict[str, bool]] = None,
-    ) -> List[str]:
+    ) -> Tuple[List[str], List[str]]:
         """
-        Kiểm tra nhanh lỗi chất lượng trên CPU (0 API call):
-        1) Mất tag [T*], lệch cặp thẻ <...>, hoặc lệch số lượng thẻ \\n
-        2) Tiêu đề <title> chưa viết hoa Title Case hoặc sai hoa mã định danh
-        3) Không tuân thủ cặp thuật ngữ trong matched_glossary
-        4) Sót cụm tiếng Anh chưa dịch
-        5) Giãn nở câu quá dài ở nhóm UI (> x2.2)
+        Kiểm tra nhanh lỗi chất lượng trên CPU (0 API call), phân tách 2 mức độ:
+        - critical_issues: mất/lệch tag, lệch \\n, sai glossary, giữ nguyên/sót EN, sai hoa mã định danh (cần repair_batch).
+        - soft_warnings: cảnh báo mềm như nhãn UI hơi dài hoặc lệch Title/Sentence Case trong <title> (chỉ ghi nhận, tiết kiệm API Free Tier).
         """
         qa_cfg = qa_config or {}
         check_newlines = bool(qa_cfg.get("strict_newline_count", True))
@@ -170,28 +167,29 @@ class TextPostprocessor:
         check_special_id = bool(qa_cfg.get("strict_special_id_case", True))
         check_ui_exp = bool(qa_cfg.get("strict_ui_expansion", True))
 
-        issues: List[str] = []
+        critical_issues: List[str] = []
+        soft_warnings: List[str] = []
         prep = preprocessor or UniversalTextPreprocessor()
         src = "" if source_text is None else str(source_text).strip()
         tgt = "" if translated_text is None else str(translated_text).strip()
         if not tgt:
-            return ["Bản dịch rỗng"]
+            return ["Bản dịch rỗng"], []
 
         if missing_tags:
-            issues.append(f"Thiếu thẻ tag gốc: {', '.join(missing_tags)}")
+            critical_issues.append(f"Thiếu thẻ tag gốc: {', '.join(missing_tags)}")
 
         # Kiểm tra cân bằng thẻ HTML/RichText giữa nguồn và đích
         src_tags = Counter((is_close, name.lower()) for is_close, name in self._HTML_TAG_RE.findall(src))
         tgt_tags = Counter((is_close, name.lower()) for is_close, name in self._HTML_TAG_RE.findall(tgt))
         if src_tags != tgt_tags:
-            issues.append("Lệch số lượng hoặc cặp thẻ định dạng <...>")
+            critical_issues.append("Lệch số lượng hoặc cặp thẻ định dạng <...>")
 
         # Kiểm tra số lượng thẻ/dấu xuống dòng (\n)
         if check_newlines:
             src_nl = src.count("\\n") + src.count("\n")
             tgt_nl = tgt.count("\\n") + tgt.count("\n")
             if src_nl > 0 and tgt_nl != src_nl:
-                issues.append(f"Lệch số lượng thẻ xuống dòng (\\n): bản dịch có {tgt_nl}/{src_nl}")
+                critical_issues.append(f"Lệch số lượng thẻ xuống dòng (\\n): bản dịch có {tgt_nl}/{src_nl}")
 
         tgt_clean = prep.strip_tags(tgt)
         tgt_clean_low = tgt_clean.lower()
@@ -200,7 +198,7 @@ class TextPostprocessor:
             for tok in re.findall(r'[a-zA-Z]{2,}', f"{en_t} {vi_t}"):
                 allowed_low.add(tok.lower())
 
-        # Kiểm tra chưa dịch hoặc phản chiếu kiểu viết hoa bên trong thẻ <title>...</title>
+        # Kiểm tra chưa dịch (critical) hoặc phản chiếu kiểu viết hoa bên trong thẻ <title>...</title> (soft)
         src_titles = re.findall(r'<title>(.*?)</title>', src, flags=re.IGNORECASE | re.DOTALL)
         tgt_titles = re.findall(r'<title>(.*?)</title>', tgt, flags=re.IGNORECASE | re.DOTALL)
         if src_titles and len(src_titles) == len(tgt_titles):
@@ -214,7 +212,7 @@ class TextPostprocessor:
                         if not w.isupper() and w.lower() not in allowed_low
                     ]
                     if len(alpha_words) >= 2 and len(translatable) >= 1:
-                        issues.append(
+                        critical_issues.append(
                             f"Nội dung bên trong thẻ <title>...</title> chưa được dịch sang tiếng Việt ('{st_clean_title}'); hãy dịch nội dung bên trong và chỉ giữ nguyên cặp thẻ <title></title>"
                         )
                         continue
@@ -240,7 +238,7 @@ class TextPostprocessor:
                         if any(c.isalpha() for c in w) and w[0].isupper() and w.lower() not in upper_en_toks
                     ]
                     if len(extra_caps) >= 3 or (len(tt_tokens_all) <= 5 and len(extra_caps) >= 2):
-                        issues.append(
+                        soft_warnings.append(
                             "Tiêu đề trong <title>...</title> bị viết hoa từng từ dù bản gốc viết kiểu câu thường (Sentence Case); hãy bỏ viết hoa thừa trừ chữ đầu và tên riêng"
                         )
                         break
@@ -260,7 +258,7 @@ class TextPostprocessor:
                         else:
                             streak = 0
                     if max_streak >= 3 or (len(non_conn) >= 3 and max_streak >= 2 and non_conn[1][0].islower()):
-                        issues.append("Tiêu đề trong <title>...</title> chưa viết hoa chuẩn Title Case theo bản gốc")
+                        soft_warnings.append("Tiêu đề trong <title>...</title> chưa viết hoa chuẩn Title Case theo bản gốc")
                         break
 
         # Kiểm tra giữ đúng chữ hoa của mã định danh / tên riêng đặc thù có gạch nối hoặc chữ số
@@ -271,7 +269,7 @@ class TextPostprocessor:
             for sid in special_ids:
                 if any(c.isdigit() for c in sid) or sum(c.isupper() for c in sid) >= 2:
                     if sid not in tgt_clean_all and sid.lower() in tgt_clean_all.lower():
-                        issues.append(f"Sai viết hoa tên riêng/mã '{sid}'")
+                        critical_issues.append(f"Sai viết hoa tên riêng/mã '{sid}'")
                         break
 
         # Kiểm tra tuân thủ glossary cho từng dòng
@@ -280,18 +278,16 @@ class TextPostprocessor:
             if not vi_clean:
                 continue
             if not re.search(r'(?<!\w)' + re.escape(vi_clean.lower()) + r'(?!\w)', tgt_clean_low):
-                issues.append(f"Chưa dùng đúng glossary '{en_t}' -> '{vi_clean}'")
+                critical_issues.append(f"Chưa dùng đúng glossary '{en_t}' -> '{vi_clean}'")
 
         # Kiểm tra sót tiếng Anh chưa dịch (bỏ qua từ trong glossary / unchanged / chữ viết hoa toàn bộ)
-
         src_wc = prep.count_words(src)
         tgt_wc = prep.count_words(tgt)
         if src_wc >= 2 and prep.has_translatable_text(src):
-            # Nếu câu nguồn và câu dịch giống nhau gần như hoàn toàn ở chữ cái ASCII
             src_alpha = re.sub(r'[^a-zA-Z]+', ' ', prep.strip_tags(src)).strip().lower()
             tgt_alpha = re.sub(r'[^a-zA-Z]+', ' ', tgt_clean).strip().lower()
             if src_alpha and src_alpha == tgt_alpha and src_alpha not in allowed_low:
-                issues.append("Bản dịch vẫn giữ nguyên tiếng Anh")
+                critical_issues.append("Bản dịch vẫn giữ nguyên tiếng Anh")
             else:
                 ascii_tokens = re.findall(r"\b[a-zA-Z]{2,}\b", tgt_clean)
                 non_allowed = [
@@ -300,13 +296,37 @@ class TextPostprocessor:
                 ]
                 func_hits = [w for w in non_allowed if w in self._EN_FUNCTION_WORDS]
                 if len(func_hits) >= 2:
-                    issues.append(f"Sót cụm tiếng Anh chưa dịch ({', '.join(func_hits[:3])})")
+                    critical_issues.append(f"Sót cụm tiếng Anh chưa dịch ({', '.join(func_hits[:3])})")
 
-        # Kiểm tra độ giãn nở quá mức ở nhãn UI ngắn
+        # Kiểm tra độ giãn nở quá mức ở nhãn UI ngắn (cảnh báo mềm)
         if check_ui_exp and category == "UI" and src_wc >= 2 and tgt_wc > max(7, int(src_wc * 2.2)):
-            issues.append(f"Nhãn UI quá dài ({tgt_wc}/{src_wc} từ), cần rút gọn súc tích hơn")
+            soft_warnings.append(f"Nhãn UI quá dài ({tgt_wc}/{src_wc} từ), cần rút gọn súc tích hơn")
 
-        return issues
+        return critical_issues, soft_warnings
+
+    def validate_translation(
+        self,
+        source_text: str,
+        translated_text: str,
+        matched_glossary: Optional[Dict[str, str]] = None,
+        missing_tags: Optional[List[str]] = None,
+        category: str = "Item/Skill",
+        preprocessor: Optional[UniversalTextPreprocessor] = None,
+        allowed_unchanged: Optional[set] = None,
+        qa_config: Optional[Dict[str, bool]] = None,
+    ) -> List[str]:
+        """Trả về danh sách hợp nhất (critical + soft) để giữ tương thích ngược với caller và test cũ."""
+        critical, soft = self.validate_translation_tiered(
+            source_text=source_text,
+            translated_text=translated_text,
+            matched_glossary=matched_glossary,
+            missing_tags=missing_tags,
+            category=category,
+            preprocessor=preprocessor,
+            allowed_unchanged=allowed_unchanged,
+            qa_config=qa_config,
+        )
+        return critical + soft
 
     def evaluate_alignment(
         self,

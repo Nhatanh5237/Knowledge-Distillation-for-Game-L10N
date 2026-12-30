@@ -1,20 +1,26 @@
 import glob
 import json
 import os
-import random
 import re
 import time
-from collections import Counter
 from typing import Dict, List, Optional, Tuple
-import httpx
-from google import genai
+
 from google.genai import types
-from google.genai.errors import APIError
+
 from src.config import BASE_DIR, FALLBACK_MODEL, GEMINI_API_KEY, PRIMARY_MODEL
+from src.gemini_core import GeminiTranslatorCore
 from src.preprocessor import UniversalTextPreprocessor
+from src.term_extractor import CorpusTermExtractor
 
 
 class KnowledgeDistiller:
+    """
+    Điều phối đúc kết tri thức từ dữ liệu đã dịch tay:
+    - Tách xử lý CPU thuần (lọc nhiễu, thống kê, rút trích ứng viên thuật ngữ) sang CorpusTermExtractor.
+    - Dùng chung hạ tầng Gemini (retry, cooldown, xử lý quota ngày, format lỗi) từ GeminiTranslatorCore.
+    - Lấy mẫu phân tầng, gọi LLM sinh style guide (rules.md) và đóng gói pack_config.json.
+    """
+
     def __init__(
         self,
         api_key: str = GEMINI_API_KEY,
@@ -24,66 +30,32 @@ class KnowledgeDistiller:
         preprocessor: Optional[UniversalTextPreprocessor] = None,
         global_rules_text: Optional[str] = None,
     ):
-        self.client = (
-            genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120000))
-            if api_key else None
-        )
         self.model = model
         self.fallback_model = fallback_model
         self.use_ai_style = use_ai_style
         self.preprocessor = preprocessor or UniversalTextPreprocessor()
+        self.extractor = CorpusTermExtractor(preprocessor=self.preprocessor)
         self.tag_regex = self.preprocessor.tag_pattern
         self.global_rules_text = (
             self._load_global_rules() if global_rules_text is None else str(global_rules_text).strip()
         )
         self.last_ai_error: Optional[str] = None
+        self._last_failed_model: str = model
 
-        self.en_stop_words = {
-            "The", "This", "That", "There", "These", "Those", "When", "Where", "Why", "How",
-            "What", "Who", "Which", "From", "Into", "With", "Without", "And", "But", "For",
-            "You", "Your", "Yours", "They", "Them", "Their", "She", "Her", "His", "Him",
-            "One", "Two", "Three", "Four", "Five", "Now", "Let", "Yes", "No", "Not", "All",
-            "Any", "Some", "Each", "Every", "More", "Most", "Other", "Such", "Only", "Own",
-            "Same", "Than", "Too", "Very", "Can", "Will", "Just", "Should", "Could", "Would",
-            "Name", "Note", "Notes", "Description", "Lore", "Text", "Title", "Info", "Information",
-            "Press", "Hold", "Select", "Continue", "Back", "Exit", "Quit", "Save", "Load",
-            "Map", "East", "West", "North", "South", "Left", "Right", "Up", "Down",
-            "Short", "Long", "Used", "Sets", "Fires", "File", "Interact", "Confirm", "Cancel",
-            "Chapter", "Part", "Page", "Item", "Items", "Weapon", "Weapons", "Skill", "Skills"
-        }
+        self._core = (
+            GeminiTranslatorCore(
+                api_key=api_key,
+                model=model,
+                fallback_model=fallback_model,
+                min_call_interval=0.0,
+            )
+            if api_key else None
+        )
+        self.client = self._core.client if self._core else None
 
-        self.common_en_stop_words = {
-            # Từ 2 ký tự & mạo từ/giới từ/đại từ/trợ động từ phổ biến
-            "a", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it",
-            "me", "my", "no", "of", "oh", "ok", "on", "or", "so", "to", "up", "us", "we",
-            "am", "re", "ll", "ve", "ah", "ha",
-            # Từ nối, đại từ, động từ/phó từ chung chung
-            "the", "and", "for", "that", "this", "with", "from", "into", "your", "you", "are",
-            "was", "were", "have", "has", "had", "not", "but", "what", "when", "where", "why",
-            "how", "who", "which", "their", "them", "they", "she", "her", "his", "him", "its",
-            "our", "out", "about", "there", "here", "then", "than", "too", "very", "can", "will",
-            "just", "should", "could", "would", "all", "any", "some", "each", "every", "more",
-            "most", "other", "such", "only", "own", "same", "been", "being", "does", "did",
-            "doing", "done", "get", "got", "use", "used", "using", "make", "made", "take", "took",
-            "look", "looks", "see", "saw", "seen", "find", "found", "need", "want", "like", "know",
-            "think", "still", "even", "also", "back", "over", "under", "after", "before", "through",
-            "between", "while", "again", "off", "down", "one", "two", "three", "much", "many",
-            "few", "way", "sort", "kind", "bit", "lot", "due", "something", "anything", "nothing",
-            "everything", "someone", "anyone", "don", "didn", "doesn", "isn", "aren", "wasn",
-            "weren", "won", "can't", "cannot", "may", "might", "must", "shall", "these", "those",
-            "because", "though", "until", "since", "both", "right", "well", "good", "bad", "yes",
-            "say", "said", "tell", "told", "ask", "asked", "seem", "seems", "come", "came",
-            "going", "give", "keep", "put", "let", "help", "try", "call", "feel", "turn", "move",
-            "work", "wait", "really", "actually", "maybe", "probably", "already", "always", "never",
-            "thing", "things", "stuff", "else", "enough", "away", "around", "near", "far",
-        }
-
-        self.vi_invalid_targets = {
-            "được", "là", "có", "không", "và", "nhưng", "hoặc", "nếu", "khi", "tại", "trong",
-            "trên", "dưới", "từ", "đến", "với", "cho", "của", "các", "những", "một", "hai",
-            "này", "đó", "kia", "ấy", "đây", "đã", "đang", "sẽ", "vẫn", "cũng", "chỉ", "rất",
-            "quá", "lắm", "chú", "dịch", "ghi", "xem", "hãy", "đừng", "xin", "cảm", "vâng"
-        }
+        self.en_stop_words = self.extractor.en_stop_words
+        self.common_en_stop_words = self.extractor.common_en_stop_words
+        self.vi_invalid_targets = self.extractor.vi_invalid_targets
 
     @staticmethod
     def _load_global_rules() -> str:
@@ -102,169 +74,34 @@ class KnowledgeDistiller:
                 continue
         return "\n".join(parts)
 
+    # ------------------------------------------------------------------ delegating helpers
     def _clean_text(self, text: str) -> str:
-        return self.preprocessor.strip_tags(text)
+        return self.extractor.clean_text(text)
 
     def _normalize_ws(self, text: str) -> str:
-        return re.sub(r'\s+', ' ', str(text)).strip()
+        return self.extractor.normalize_ws(text)
 
     @staticmethod
     def _truncate_example(text: str, max_chars: int = 220) -> str:
-        """Rút gọn ví dụ dài ở ranh giới từ để tiết kiệm token khi nạp rules.md vào mọi batch."""
-        norm = re.sub(r'\s+', ' ', str(text)).strip()
-        if len(norm) <= max_chars:
-            return norm
-        cut = norm[:max_chars].rsplit(' ', 1)[0].strip()
-        if not cut:
-            cut = norm[:max_chars].strip()
-        return cut.rstrip('.,;:') + "..."
-
-    def _safe_parse_json(self, raw_text: Optional[str]) -> Dict:
-        if not raw_text:
-            raise json.JSONDecodeError("Phản hồi rỗng từ Gemini API", "", 0)
-        cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw_text.strip())
-        start_idx = cleaned.find('{')
-        if start_idx == -1:
-            raise json.JSONDecodeError("Không tìm thấy JSON object hợp lệ", cleaned, 0)
-        parsed, _ = json.JSONDecoder().raw_decode(cleaned, start_idx)
-        return parsed if isinstance(parsed, dict) else {}
-
-    @staticmethod
-    def _is_daily_quota_error(exc: BaseException) -> bool:
-        msg = str(exc)
-        return getattr(exc, "code", None) == 429 and (
-            "PerDay" in msg or "FreeTier" in msg or "per day" in msg.lower()
-        )
+        return CorpusTermExtractor.truncate_example(text, max_chars=max_chars)
 
     @staticmethod
     def _format_api_error(exc: BaseException, model_name: str = "") -> str:
-        """Tóm tắt lỗi Gemini API ngắn gọn, dễ đọc thay vì in nguyên JSON thô dài."""
-        code = getattr(exc, "code", None)
-        raw_msg = str(exc)
-        tag = f"[{model_name}] " if model_name else ""
-
-        if code == 429:
-            retry_match = re.search(r"Please retry in ([^\s.'\"]+)", raw_msg)
-            retry_hint = f", thử lại sau {retry_match.group(1)}" if retry_match else ""
-            if "PerDay" in raw_msg or "FreeTier" in raw_msg or "per day" in raw_msg.lower():
-                limit_m = re.search(r"limit:\s*(\d+)", raw_msg)
-                lim = f" (giới hạn {limit_m.group(1)} req/ngày)" if limit_m else ""
-                return f"Hết hạn mức ngày của model {tag}(HTTP 429{lim}{retry_hint})"
-            return f"Vượt giới hạn tốc độ gọi API {tag}(HTTP 429{retry_hint})"
-        if code == 503:
-            return f"Model {tag}đang quá tải tạm thời (HTTP 503 UNAVAILABLE)"
-        if code == 504:
-            return f"Model {tag}phản hồi quá thời gian chờ (HTTP 504)"
-        if code in (401, 403):
-            return f"Lỗi xác thực/quyền truy cập API key (HTTP {code})"
-        if code:
-            return f"Lỗi Gemini API {tag}(HTTP {code})"
-        return f"{type(exc).__name__}: {raw_msg[:180]}"
+        return GeminiTranslatorCore.format_api_error(exc, model_name=model_name)
 
     def _call_with_retry(self, request_builder, max_retries: int = 5):
-        delay = 5.0
-        current_model = self.model
-        exhausted_models = set()
-        last_model = current_model
-        for attempt in range(max_retries):
-            last_model = current_model
-            try:
-                return request_builder(current_model)
-            except (
-                APIError,
-                httpx.TransportError,   # gồm timeout, lỗi kết nối, lỗi giao thức
-                json.JSONDecodeError,
-            ) as e:
-                code = getattr(e, "code", None)
-                # Lỗi do key/tham số sai thì thử lại cũng vô ích
-                if code in (400, 401, 403, 404):
-                    raise
-                if self._is_daily_quota_error(e):
-                    exhausted_models.add(current_model)
-                if attempt >= max_retries - 1:
-                    self._last_failed_model = last_model
-                    raise
-
-                # Chọn model cho lần thử tiếp: tránh quay lại model đã hết quota ngày
-                other_model = self.fallback_model if current_model == self.model else self.model
-                if other_model and other_model not in exhausted_models:
-                    current_model = other_model
-                elif current_model in exhausted_models and other_model:
-                    current_model = other_model
-
-                if current_model in exhausted_models and all(
-                    m in exhausted_models for m in (self.model, self.fallback_model) if m
-                ):
-                    self._last_failed_model = last_model
-                    raise
-
-                wait = delay * (0.5 + random.random())
-                headers = getattr(getattr(e, "response", None), "headers", None)
-                if headers is not None:
-                    try:
-                        wait = max(wait, min(float(headers.get("retry-after")), 60.0))
-                    except (TypeError, ValueError):
-                        pass
-
-                err_label = f"HTTP {code}" if code else type(e).__name__
-                print(f"⚠️ Gemini Train API bận ({err_label}), thử lại lần {attempt + 2}/{max_retries} sau {wait:.0f}s với [{current_model}]...")
-                time.sleep(wait)
-                delay = min(delay * 2, 35.0)
-
-    def _classify_text_category(self, raw_en: str, clean_en: str) -> str:
-        """Phân loại thể loại văn bản trên CPU dựa trên đặc trưng hình thức và độ dài."""
-        words = clean_en.split()
-        wc = len(words)
-        if wc <= 4:
-            return "UI_and_Labels"
-        if '"' in raw_en or "“" in raw_en or clean_en.endswith("?") or clean_en.endswith("!"):
-            return "Dialogue"
-        if wc >= 22 or "\\n" in raw_en:
-            return "Lore_and_Narrative"
-        return "Item_and_Skill_Descriptions"
-
-    def _extract_mid_sentence_entities(self, text: str, pattern: re.Pattern) -> List[str]:
-        clauses = re.split(r'(?:[.!?:;\n\r]+|^\s*["\'\-\•\*\(\[]+\s*)', text)
-        entities = []
-        for clause in clauses:
-            words = clause.strip().split()
-            if len(words) <= 1:
-                continue
-            mid_text = " ".join(words[1:])
-            for m in pattern.findall(mid_text):
-                clean_m = m.strip()
-                if (
-                    len(clean_m) >= 3
-                    and clean_m not in self.en_stop_words
-                    and "'" not in clean_m
-                    and not clean_m.isdigit()
-                ):
-                    entities.append(clean_m)
-        return entities
-
-    def _is_unchanged_term(self, en_term: str, vi_term: str) -> bool:
-        """Kiểm tra cặp thuật ngữ có giữ nguyên nghĩa/hình thức (không thay đổi khi dịch) hay không."""
-        en_norm = self._normalize_ws(en_term).lower()
-        vi_norm = self._normalize_ws(vi_term).lower()
-        if not en_norm or not vi_norm:
-            return True
-        if en_norm == vi_norm:
-            return True
-        en_alnum = re.sub(r'\W+', '', en_norm)
-        vi_alnum = re.sub(r'\W+', '', vi_norm)
-        return bool(en_alnum) and en_alnum == vi_alnum
-
-    @staticmethod
-    def _is_code_like_term(term: str) -> bool:
-        """Nhận diện mã hiệu viết hoa toàn bộ, ký hiệu viết tắt có dấu chấm hoặc chứa chữ số (vd mã đơn vị, ký hiệu kỹ thuật)."""
-        clean = term.strip()
-        if len(clean) <= 2:
-            return True
-        if clean.isupper():
-            return True
-        if "." in clean or any(ch.isdigit() for ch in clean):
-            return True
-        return False
+        if self._core is None:
+            raise ValueError("Thiếu GEMINI_API_KEY để gọi Gemini API.")
+        try:
+            return self._core._call_with_retry(
+                request_builder,
+                max_retries=max_retries,
+                alternate_models=True,
+                log_all_retries=True,
+                sleep_fn=time.sleep,
+            )
+        finally:
+            self._last_failed_model = getattr(self._core, "_last_failed_model", self.model)
 
     def _prepare_few_shot_pairs(
         self,
@@ -272,125 +109,13 @@ class KnowledgeDistiller:
         max_words: int = 400,
         max_chars: int = 2000,
     ) -> Tuple[List[Dict[str, str]], Dict[str, int]]:
-        """
-        Lọc kho câu mẫu (golden_few_shot_pairs) cho Translation Memory & Benchmark:
-        - Bỏ dòng chỉ có tag/số/ký tự đặc biệt (không có chữ cái).
-        - Bỏ các cặp (en, vi) trùng lặp hoàn toàn để giảm phình file JSON, nhưng vẫn giữ bản khác tag/EN==VI.
-        - Bỏ các cặp quá dài vượt ngưỡng max_words / max_chars.
-        """
-        pairs: List[Dict[str, str]] = []
-        seen_raw_pairs = set()
-        skipped_non_translatable = 0
-        skipped_duplicates = 0
-        skipped_long = 0
-
-        for en, vi, _ in memory_bank:
-            en_s = str(en).strip()
-            vi_s = str(vi).strip()
-            if not en_s or not vi_s or not self.preprocessor.has_translatable_text(en_s):
-                skipped_non_translatable += 1
-                continue
-            pair_key = (en_s, vi_s)
-            if pair_key in seen_raw_pairs:
-                skipped_duplicates += 1
-                continue
-            seen_raw_pairs.add(pair_key)
-            if not self._is_within_few_shot_limits(en_s, vi_s, max_words=max_words, max_chars=max_chars):
-                skipped_long += 1
-                continue
-            pairs.append({"en": en_s, "vi": vi_s})
-
-        return pairs, {
-            "skipped_few_shot_non_translatable": skipped_non_translatable,
-            "skipped_few_shot_duplicate_lines": skipped_duplicates,
-            "skipped_long_few_shot_pairs": skipped_long,
-        }
+        return self.extractor.prepare_few_shot_pairs(memory_bank, max_words=max_words, max_chars=max_chars)
 
     def _prepare_learning_bank(
         self,
         memory_bank: List[Tuple[str, str, set]],
     ) -> Tuple[List[Tuple[str, str, set]], Dict[str, int]]:
-        """
-        Lọc tập học cho Train:
-        - Loại bỏ các dòng chỉ có tag/số hoặc giữ nguyên tiếng Anh (EN == VI).
-        - Loại bỏ các dòng trùng lặp để tránh câu UI lặp lại nhiều lần làm lệch tần suất và mẫu học.
-        """
-        learning_bank: List[Tuple[str, str, set]] = []
-        seen_pairs = set()
-        skipped_unchanged = 0
-        skipped_duplicates = 0
-        skipped_non_translatable = 0
-
-        for en, vi, tokens in memory_bank:
-            clean_en = self._clean_text(en)
-            clean_vi = self._clean_text(vi)
-            if not clean_en or not clean_vi or not self.preprocessor.has_translatable_text(en):
-                skipped_non_translatable += 1
-                continue
-            if self._is_unchanged_term(clean_en, clean_vi):
-                skipped_unchanged += 1
-                continue
-            pair_key = (clean_en.lower(), clean_vi.lower())
-            if pair_key in seen_pairs:
-                skipped_duplicates += 1
-                continue
-            seen_pairs.add(pair_key)
-            learning_bank.append((en, vi, tokens))
-
-        stats = {
-            "learning_pairs_used": len(learning_bank),
-            "skipped_unchanged_lines": skipped_unchanged,
-            "skipped_duplicate_lines": skipped_duplicates,
-            "skipped_non_translatable": skipped_non_translatable,
-        }
-        return learning_bank, stats
-
-    def _unique_cleaned_en_lines(self, memory_bank: List[Tuple[str, str, set]]) -> List[str]:
-        """Trả về danh sách các câu tiếng Anh duy nhất (đã bỏ tag) để đếm số dòng xuất hiện chính xác."""
-        seen = set()
-        lines: List[str] = []
-        for en, _, _ in memory_bank:
-            clean_en = self._clean_text(en)
-            key = clean_en.lower()
-            if clean_en and key not in seen:
-                seen.add(key)
-                lines.append(clean_en)
-        return lines
-
-    def _count_term_lines(
-        self,
-        term: str,
-        cleaned_en_lines: List[str]
-    ) -> int:
-        """Đếm chính xác số dòng nguồn khác nhau có chứa thuật ngữ."""
-        clean_term = self._normalize_ws(term)
-        if not clean_term:
-            return 0
-        pattern = re.compile(r'(?<!\w)' + re.escape(clean_term) + r'(?!\w)', re.IGNORECASE)
-        return sum(1 for line in cleaned_en_lines if pattern.search(line))
-
-    def _term_appears_in_lines(
-        self,
-        term: str,
-        cleaned_en_lines: List[str],
-    ) -> bool:
-        """Kiểm tra thuật ngữ (hoặc dạng số nhiều/sở hữu cách cơ bản) có xuất hiện trong danh sách dòng còn trống hay không."""
-        clean_term = self._normalize_ws(term)
-        if not clean_term or not cleaned_en_lines:
-            return False
-        variants = [clean_term]
-        if len(clean_term) >= 3 and clean_term.isascii() and clean_term[-1].isalpha():
-            low = clean_term.lower()
-            variants.extend([f"{clean_term}'s", f"{clean_term}’s"])
-            if low.endswith(("s", "x", "z", "ch", "sh")):
-                variants.append(f"{clean_term}es")
-            elif len(clean_term) >= 4 and low.endswith("y") and clean_term[-2].lower() not in "aeiou":
-                variants.extend([f"{clean_term[:-1]}ies", f"{clean_term}s"])
-            else:
-                variants.append(f"{clean_term}s")
-        alt = "|".join(re.escape(v) for v in variants)
-        pattern = re.compile(rf'(?<!\w)(?:{alt})(?!\w)', re.IGNORECASE)
-        return any(pattern.search(line) for line in cleaned_en_lines)
+        return self.extractor.prepare_learning_bank(memory_bank)
 
     def _filter_glossary_suggestions(
         self,
@@ -400,43 +125,13 @@ class KnowledgeDistiller:
         min_line_freq: int = 3,
         allow_selective_unchanged: bool = False,
     ) -> Dict[str, str]:
-        """
-        Lọc glossary:
-        - Chỉ giữ thuật ngữ xuất hiện >= min_line_freq dòng nguồn khác nhau.
-        - Bỏ cặp EN == VI nếu là mã viết hoa/ký hiệu kỹ thuật hoặc khi không bật chế độ chọn lọc.
-        """
-        if not isinstance(raw_suggestions, dict) or not raw_suggestions:
-            return {}
-
-        cleaned_en_lines = self._unique_cleaned_en_lines(memory_bank)
-        filtered: Dict[str, str] = {}
-        seen_lower = set(existing_lower_set)
-
-        for k, v in raw_suggestions.items():
-            k_clean = self._normalize_ws(k)
-            v_clean = self._normalize_ws(v)
-            if not k_clean or not v_clean:
-                continue
-            k_low = k_clean.lower()
-            if (
-                k_low in seen_lower
-                or k_clean in self.en_stop_words
-                or k_low in self.common_en_stop_words
-                or v_clean.lower() in self.vi_invalid_targets
-            ):
-                continue
-
-            if self._is_unchanged_term(k_clean, v_clean):
-                if not allow_selective_unchanged or self._is_code_like_term(k_clean):
-                    continue
-
-            if self._count_term_lines(k_clean, cleaned_en_lines) < min_line_freq:
-                continue
-
-            filtered[k_clean] = v_clean
-            seen_lower.add(k_low)
-
-        return filtered
+        return self.extractor.filter_glossary_suggestions(
+            raw_suggestions,
+            memory_bank,
+            existing_lower_set=existing_lower_set,
+            min_line_freq=min_line_freq,
+            allow_selective_unchanged=allow_selective_unchanged,
+        )
 
     def _extract_high_precision_candidates(
         self,
@@ -445,77 +140,9 @@ class KnowledgeDistiller:
         min_freq: int = 3,
         include_unchanged: bool = False,
     ) -> Tuple[Dict[str, str], List[str]]:
-        en_proper_re = re.compile(
-            r'\b([A-Z][a-zA-Z0-9-]+(?:\s+(?:of|the|and|in|on|to|from)\s+[A-Z][a-zA-Z0-9-]+|\s+[A-Z][a-zA-Z0-9-]+)*)\b'
+        return self.extractor.extract_high_precision_candidates(
+            memory_bank, existing_lower_set=existing_lower_set, min_freq=min_freq, include_unchanged=include_unchanged
         )
-        # Liệt kê tường minh bảng chữ cái hoa tiếng Việt để tránh dải Unicode [À-Ỹ] khớp nhầm chữ thường (đ, ă, ể...)
-        vi_upper = "A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴÝỶỸ"
-        vi_all = vi_upper + vi_upper.lower() + "0-9-"
-        vi_proper_re = re.compile(
-            rf'\b([{vi_upper}][{vi_all}]+(?:\s+(?:của|và|trong|trên|từ)\s+[{vi_upper}][{vi_all}]+|\s+[{vi_upper}][{vi_all}]+)*)\b'
-        )
-
-        term_freq = Counter()
-        kept_as_is_count = Counter()
-        vi_candidates: Dict[str, Counter] = {}
-        seen_en_lines = set()
-
-        for en, vi, _ in memory_bank:
-            clean_en = self._clean_text(en)
-            clean_vi = self._clean_text(vi)
-            if not clean_en or not clean_vi:
-                continue
-            en_key = clean_en.lower()
-            if en_key in seen_en_lines:
-                continue
-            seen_en_lines.add(en_key)
-
-            en_terms = self._extract_mid_sentence_entities(clean_en, en_proper_re)
-            vi_terms = self._extract_mid_sentence_entities(clean_vi, vi_proper_re)
-
-            for et in set(en_terms):
-                if et.lower() in existing_lower_set:
-                    continue
-
-                term_freq[et] += 1
-                if et not in vi_candidates:
-                    vi_candidates[et] = Counter()
-
-                if re.search(r'(?<!\w)' + re.escape(et) + r'(?!\w)', clean_vi):
-                    kept_as_is_count[et] += 1
-                    if include_unchanged:
-                        vi_candidates[et][et] += 1
-                else:
-                    if len(clean_en.split()) <= 28:
-                        en_wc = len(et.split())
-                        for vt in set(vi_terms):
-                            vt_low = vt.lower()
-                            if vt_low in self.vi_invalid_targets or len(vt) < 3:
-                                continue
-                            if abs(en_wc - len(vt.split())) <= 2:
-                                vi_candidates[et][vt] += 1
-
-        suggested = {}
-        unchanged_entities: List[str] = []
-        for et, freq in term_freq.most_common():
-            if freq < min_freq:
-                continue
-            if kept_as_is_count[et] >= max(2, int(freq * 0.6)):
-                unchanged_entities.append(et)
-                if include_unchanged:
-                    suggested[et] = et
-                continue
-            if et in vi_candidates and vi_candidates[et]:
-                best_vi, count = vi_candidates[et].most_common(1)[0]
-                if best_vi.lower() in self.vi_invalid_targets:
-                    continue
-                if not include_unchanged and self._is_unchanged_term(et, best_vi):
-                    continue
-                non_kept_freq = max(1, freq - kept_as_is_count[et])
-                if count >= max(min_freq, int(non_kept_freq * 0.6)):
-                    suggested[et] = best_vi
-
-        return suggested, unchanged_entities[:40]
 
     def _extract_common_noun_candidates(
         self,
@@ -525,76 +152,35 @@ class KnowledgeDistiller:
         min_freq: int = 3,
         max_candidates: int = 35,
     ) -> List[Dict[str, int]]:
-        """
-        Tìm các từ/cụm từ tiếng Anh (1–3 từ, loại bỏ stop-word kể cả 2 ký tự) lặp lại >= min_freq dòng
-        khác nhau và khử các mảnh n-gram cắt chồng lấn trên cùng tập dòng (như biểu mẫu lặp).
-        """
-        unique_lines = self._unique_cleaned_en_lines(memory_bank)
-        phrase_lines: Dict[str, set] = {}
-
-        for line_idx, line in enumerate(unique_lines):
-            tokens = re.findall(r"[a-z][a-z0-9'-]*", line.lower())
-            if not tokens:
-                continue
-            line_phrases = set()
-            n_tok = len(tokens)
-            for i in range(n_tok):
-                w1 = tokens[i]
-                if len(w1) >= 3 and w1 not in self.common_en_stop_words and "'" not in w1:
-                    line_phrases.add(w1)
-                for span in (2, 3):
-                    if i + span > n_tok:
-                        continue
-                    chunk = tokens[i:i + span]
-                    if chunk[0] in self.common_en_stop_words or chunk[-1] in self.common_en_stop_words:
-                        continue
-                    # Không chấp nhận 2-gram mà cả 2 từ đều là stop-word hoặc từ quá ngắn
-                    if all(w in self.common_en_stop_words for w in chunk):
-                        continue
-                    if any("'" in w or len(w) < 2 for w in chunk):
-                        continue
-                    line_phrases.add(" ".join(chunk))
-
-            for ph in line_phrases:
-                if ph in existing_lower_set or ph in stat_keys_lower:
-                    continue
-                phrase_lines.setdefault(ph, set()).add(line_idx)
-
-        qualifying = {ph: lines for ph, lines in phrase_lines.items() if len(lines) >= min_freq}
-        # Sắp xếp ưu tiên cụm nhiều từ trước, rồi theo số dòng giảm dần
-        ordered = sorted(
-            qualifying.keys(),
-            key=lambda p: (len(p.split()), len(qualifying[p])),
-            reverse=True,
+        return self.extractor.extract_common_noun_candidates(
+            memory_bank,
+            existing_lower_set=existing_lower_set,
+            stat_keys_lower=stat_keys_lower,
+            min_freq=min_freq,
+            max_candidates=max_candidates,
         )
 
-        kept_phrases: List[str] = []
-        for ph in ordered:
-            ph_lines = qualifying[ph]
-            ph_words = ph.split()
-            is_redundant = False
+    def _analyze_granular_statistics(self, memory_bank: List[Tuple[str, str, set]]) -> Dict:
+        return self.extractor.analyze_granular_statistics(memory_bank)
 
-            for kept in kept_phrases:
-                kept_lines = qualifying[kept]
-                overlap = len(ph_lines & kept_lines)
-                if overlap < 0.85 * len(ph_lines):
-                    continue
-                # 1) Cụm ngắn bị chứa trọn trong cụm dài hơn trên gần như cùng tập dòng
-                if len(ph_words) < len(kept.split()) and re.search(r'(?<!\w)' + re.escape(ph) + r'(?!\w)', kept):
-                    is_redundant = True
-                    break
-                # 2) Hai n-gram cùng độ dài cắt chồng lấn (trượt cửa sổ trên cùng 1 template lặp)
-                kept_words = kept.split()
-                if len(ph_words) >= 2 and len(kept_words) >= 2:
-                    if ph_words[1:] == kept_words[:-1] or ph_words[:-1] == kept_words[1:]:
-                        is_redundant = True
-                        break
+    def _extract_capitalization_profile(self, memory_bank: List[Tuple[str, str, set]]) -> Dict:
+        return self.extractor.extract_capitalization_profile(memory_bank)
 
-            if not is_redundant:
-                kept_phrases.append(ph)
+    def _validate_pronoun_claim(
+        self,
+        claim_text: str,
+        memory_bank: List[Tuple[str, str, set]],
+    ) -> str:
+        return self.extractor.validate_pronoun_claim(claim_text, memory_bank)
 
-        kept_phrases.sort(key=lambda p: (len(p.split()) > 1, len(qualifying[p])), reverse=True)
-        return [{"term": ph, "lines": len(qualifying[ph])} for ph in kept_phrases[:max_candidates]]
+    def _is_within_few_shot_limits(
+        self,
+        en: str,
+        vi: str,
+        max_words: int = 400,
+        max_chars: int = 2000,
+    ) -> bool:
+        return self.extractor.is_within_few_shot_limits(en, vi, max_words=max_words, max_chars=max_chars)
 
     @staticmethod
     def _even_pick(items: list, k: int) -> list:
@@ -605,22 +191,6 @@ class KnowledgeDistiller:
         if n <= k:
             return list(items)
         return [items[i * n // k] for i in range(k)]
-
-    def _is_within_few_shot_limits(
-        self,
-        en: str,
-        vi: str,
-        max_words: int = 400,
-        max_chars: int = 2000,
-    ) -> bool:
-        """Kiểm tra cặp câu ví dụ không vượt quá ngưỡng từ hoặc ký tự."""
-        en_s = "" if en is None else str(en)
-        vi_s = "" if vi is None else str(vi)
-        if len(en_s) > max_chars or len(vi_s) > max_chars:
-            return False
-        en_wc = len(self._clean_text(en_s).split())
-        vi_wc = len(self._clean_text(vi_s).split())
-        return en_wc <= max_words and vi_wc <= max_words
 
     def _collect_stratified_pairs_for_llm(
         self,
@@ -646,9 +216,9 @@ class KnowledgeDistiller:
                     clean_vi = self._clean_text(vi)
                     if 2 <= len(clean_en.split()) <= 55:
                         selected.append({
-                            "category": self._classify_text_category(en, clean_en),
+                            "category": self.extractor.classify_text_category(en, clean_en),
                             "en": clean_en,
-                            "vi": clean_vi
+                            "vi": clean_vi,
                         })
                         seen_en.add(en)
                         break
@@ -670,7 +240,7 @@ class KnowledgeDistiller:
             selected.append({
                 "category": "Tagged_Technical",
                 "en": self._normalize_ws(en),
-                "vi": self._normalize_ws(vi)
+                "vi": self._normalize_ws(vi),
             })
             seen_en.add(en)
 
@@ -679,7 +249,7 @@ class KnowledgeDistiller:
             "UI_and_Labels": [],
             "Item_and_Skill_Descriptions": [],
             "Dialogue": [],
-            "Lore_and_Narrative": []
+            "Lore_and_Narrative": [],
         }
         for en, vi, _ in memory_bank:
             if en in seen_en:
@@ -689,7 +259,7 @@ class KnowledgeDistiller:
             clean_en = self._clean_text(en)
             clean_vi = self._clean_text(vi)
             if clean_en and clean_vi:
-                cat = self._classify_text_category(en, clean_en)
+                cat = self.extractor.classify_text_category(en, clean_en)
                 buckets[cat].append((clean_en, clean_vi))
 
         remaining = max(0, max_pairs - len(selected))
@@ -697,7 +267,7 @@ class KnowledgeDistiller:
             "UI_and_Labels": max(1, int(remaining * 0.12)),
             "Item_and_Skill_Descriptions": max(1, int(remaining * 0.28)),
             "Dialogue": max(1, int(remaining * 0.30)),
-            "Lore_and_Narrative": max(1, int(remaining * 0.30))
+            "Lore_and_Narrative": max(1, int(remaining * 0.30)),
         }
         for cat, q in quotas.items():
             for en_s, vi_s in self._even_pick(buckets[cat], q):
@@ -706,218 +276,6 @@ class KnowledgeDistiller:
                 selected.append({"category": cat, "en": en_s, "vi": vi_s})
 
         return selected[:max_pairs]
-
-    def _analyze_granular_statistics(self, memory_bank: List[Tuple[str, str, set]]) -> Dict:
-        """
-        Thống kê độ giãn nở từ, tỷ lệ tách câu theo từng thể loại, và tần suất đại từ xưng hô.
-        Ưu tiên đếm đại từ trên nhóm Dialogue (và Lore khi Dialogue ít) để tránh nhiễu từ UI/Item.
-        """
-        pronoun_candidates = [
-            "tôi", "ta", "con", "em", "anh", "chị", "ngài", "ngươi", "bạn", "cậu", "mình",
-            "chúng ta", "chúng tôi", "họ", "hắn", "nàng", "cô ấy", "anh ấy"
-        ]
-        dialogue_pronoun_counts = Counter()
-        narrative_pronoun_counts = Counter()
-        category_stats = {
-            "UI_and_Labels": {"count": 0, "en_words": [], "vi_words": [], "split_ratios": []},
-            "Item_and_Skill_Descriptions": {"count": 0, "en_words": [], "vi_words": [], "split_ratios": []},
-            "Dialogue": {"count": 0, "en_words": [], "vi_words": [], "split_ratios": []},
-            "Lore_and_Narrative": {"count": 0, "en_words": [], "vi_words": [], "split_ratios": []}
-        }
-
-        for en, vi, _ in memory_bank:
-            clean_en = self._clean_text(en)
-            clean_vi = self._clean_text(vi)
-            if not clean_en or not clean_vi:
-                continue
-
-            cat = self._classify_text_category(en, clean_en)
-            en_wc = max(1, len(clean_en.split()))
-            vi_wc = max(1, len(clean_vi.split()))
-
-            en_sents = max(1, len([s for s in re.split(r'[.!?]+', clean_en) if s.strip()]))
-            vi_sents = max(1, len([s for s in re.split(r'[.!?]+', clean_vi) if s.strip()]))
-
-            category_stats[cat]["count"] += 1
-            category_stats[cat]["en_words"].append(en_wc)
-            category_stats[cat]["vi_words"].append(vi_wc)
-            category_stats[cat]["split_ratios"].append(vi_sents / en_sents)
-
-            if cat in ("Dialogue", "Lore_and_Narrative"):
-                vi_low = f" {clean_vi.lower()} "
-                target_counter = dialogue_pronoun_counts if cat == "Dialogue" else narrative_pronoun_counts
-                for p in pronoun_candidates:
-                    matches = len(re.findall(r'\b' + re.escape(p) + r'\b', vi_low))
-                    if matches:
-                        target_counter[p] += matches
-
-        by_category_summary = {}
-        for cat, data in category_stats.items():
-            c = data["count"]
-            if c == 0:
-                continue
-            avg_en = round(sum(data["en_words"]) / c, 1)
-            avg_vi = round(sum(data["vi_words"]) / c, 1)
-            expansion = round(avg_vi / max(0.1, avg_en), 2)
-            split_ratio = round(sum(data["split_ratios"]) / c, 2)
-            by_category_summary[cat] = {
-                "total_lines": c,
-                "avg_en_words": avg_en,
-                "avg_vi_words": avg_vi,
-                "length_expansion_ratio": expansion,
-                "sentence_split_ratio": split_ratio
-            }
-
-        combined_pronouns = (
-            dialogue_pronoun_counts
-            if sum(dialogue_pronoun_counts.values()) >= 15
-            else (dialogue_pronoun_counts + narrative_pronoun_counts)
-        )
-        top_pronouns = {k: v for k, v in combined_pronouns.most_common(12)}
-        return {
-            "by_category": by_category_summary,
-            "top_pronouns_frequency": top_pronouns
-        }
-
-    def _extract_capitalization_profile(self, memory_bank: List[Tuple[str, str, set]]) -> Dict:
-        """
-        Tự động học thói quen định dạng & viết hoa đặc thù của chính dự án đang train:
-        - Kiểu xuống dòng chủ đạo (escaped \\n vs raw newline) & tỷ lệ khớp chính xác số lượng \\n.
-        - Tỷ lệ phản chiếu Title Case trong thẻ <title>...</title>.
-        - Các cụm danh từ / thuật ngữ viết hoa giữa câu thường gặp trong dự án kèm cách dịch phổ biến nhất.
-        """
-        vi_connectors = {
-            "của", "và", "về", "cho", "trong", "với", "từ", "ở", "tại", "đến", "là", "một",
-            "các", "những", "như", "hay", "hoặc", "để", "khi", "nếu", "theo", "qua", "bằng",
-            "trên", "dưới", "sau", "trước", "vì", "do", "nên", "mà", "ml", "mg", "cm", "mm", "km", "kg", "nm",
-        }
-        escaped_count = 0
-        raw_nl_count = 0
-        multiline_total = 0
-        multiline_exact = 0
-
-        strict_en_titles = 0
-        vi_title_case_ok = 0
-
-        mid_cap_lines: Dict[str, set] = {}
-        mid_cap_examples: Dict[str, str] = {}
-        sentence_starts_to_skip = {
-            "the", "a", "an", "this", "that", "these", "those", "it", "he", "she", "they", "we", "you", "i",
-            "if", "when", "while", "after", "before", "in", "on", "at", "for", "from", "to", "by", "with",
-            "no", "yes", "all", "always", "never", "please", "warning", "note", "error", "status",
-        }
-
-        for line_idx, (en, vi, _) in enumerate(memory_bank):
-            en_s = "" if en is None else str(en)
-            vi_s = "" if vi is None else str(vi)
-            if "\\n" in en_s:
-                escaped_count += 1
-            if "\n" in en_s:
-                raw_nl_count += 1
-            src_nl = en_s.count("\\n") + en_s.count("\n")
-            tgt_nl = vi_s.count("\\n") + vi_s.count("\n")
-            if src_nl > 0:
-                multiline_total += 1
-                if src_nl == tgt_nl:
-                    multiline_exact += 1
-
-            en_titles = re.findall(r'<title>(.*?)</title>', en_s, flags=re.IGNORECASE | re.DOTALL)
-            vi_titles = re.findall(r'<title>(.*?)</title>', vi_s, flags=re.IGNORECASE | re.DOTALL)
-            if en_titles and len(en_titles) == len(vi_titles):
-                for st_raw, tt_raw in zip(en_titles, vi_titles):
-                    st_words = re.findall(r"[A-Za-zÀ-ỹ0-9'-]+", self._clean_text(st_raw))
-                    long_en = [w for w in st_words if sum(c.isalpha() for c in w) >= 4]
-                    if len(long_en) >= 2 and all(w[0].isupper() for w in long_en):
-                        strict_en_titles += 1
-                        tt_words = re.findall(r"[A-Za-zÀ-ỹ]+", self._clean_text(tt_raw))
-                        non_conn = [w for w in tt_words if w.lower() not in vi_connectors]
-                        streak, max_streak = 0, 0
-                        for w in non_conn:
-                            if w[0].islower():
-                                streak += 1
-                                max_streak = max(max_streak, streak)
-                            else:
-                                streak = 0
-                        if not (max_streak >= 3 or (len(non_conn) >= 3 and max_streak >= 2 and non_conn[1][0].islower())):
-                            vi_title_case_ok += 1
-
-            # Trích cụm danh từ viết hoa nằm giữa câu (tách dòng trước để không ghép nhầm từ qua ranh giới \n)
-            body_raw = re.sub(r'<title>.*?</title>', ' ', en_s, flags=re.IGNORECASE | re.DOTALL)
-            for line_part in re.split(r'(?:\\n|\n)+', body_raw):
-                clean_part = self._clean_text(line_part)
-                for sent in re.split(r'(?<=[.!?])\s+', clean_part):
-                    words = sent.strip().split()
-                    if len(words) < 3:
-                        continue
-                    for m in re.finditer(r'(?<=[a-z,;:\"\'\(\s])\b([A-Z][a-z]{2,}(?:\s+(?:of\s+|the\s+)?[A-Z][a-z]{2,}){0,2})\b', sent[len(words[0]):]):
-                        term = m.group(1).strip()
-                        low = term.lower()
-                        if low in sentence_starts_to_skip or low in self.common_en_stop_words or self._is_code_like_term(term):
-                            continue
-                        mid_cap_lines.setdefault(term, set()).add(line_idx)
-                        if term not in mid_cap_examples:
-                            mid_cap_examples[term] = self._truncate_example(self._clean_text(vi_s), max_chars=90)
-
-        newline_style = "escaped" if escaped_count >= raw_nl_count and escaped_count > 0 else ("raw" if raw_nl_count > 0 else "none")
-        exact_nl_ratio = round(multiline_exact / multiline_total, 3) if multiline_total else 1.0
-        title_case_ratio = round(vi_title_case_ok / strict_en_titles, 3) if strict_en_titles else 1.0
-
-        frequent_mid_caps = [
-            {"term": t, "lines": len(lines), "sample_vi": mid_cap_examples.get(t, "")}
-            for t, lines in sorted(mid_cap_lines.items(), key=lambda x: (len(x[1]), len(x[0].split())), reverse=True)
-            if len(lines) >= 2
-        ][:12]
-
-        return {
-            "newline_style": newline_style,
-            "multiline_pairs": multiline_total,
-            "exact_newline_ratio": exact_nl_ratio,
-            "strict_newline_count": True if multiline_total < 3 else (exact_nl_ratio >= 0.85),
-            "strict_en_titles": strict_en_titles,
-            "vi_title_case_ok": vi_title_case_ok,
-            "title_case_ratio": title_case_ratio,
-            "strict_title_case": True if strict_en_titles < 3 else (title_case_ratio >= 0.60),
-            "mid_sentence_capitalized_terms": frequent_mid_caps,
-        }
-
-    def _validate_pronoun_claim(
-        self,
-        claim_text: str,
-        memory_bank: List[Tuple[str, str, set]],
-    ) -> str:
-        """
-        Kiểm chứng từng câu trong pronoun_matrix trên toàn bộ tập học:
-        - Bỏ qua các đại từ nằm trong mệnh đề phủ định/cấm (tránh, cấm, không dùng...).
-        - Chỉ loại bỏ câu có đại từ thực sự không xuất hiện, không xóa trắng oan toàn bộ mục.
-        """
-        if not claim_text:
-            return ""
-        all_vi = " ".join(self._clean_text(vi).lower() for _, vi, _ in memory_bank)
-        negation_re = re.compile(r'(tránh|cấm|không dùng|không được dùng|thay vì|tuyệt đối không)')
-
-        sentences = re.split(r'(?<=[.!?])\s+', claim_text.strip())
-        kept_sentences: List[str] = []
-
-        for sent in sentences:
-            sent_clean = sent.strip()
-            if not sent_clean:
-                continue
-            valid = True
-            for m in re.finditer(r"['\"]([a-zà-ỹ\s/-]+)['\"]", sent_clean.lower()):
-                prefix = sent_clean[:m.start()].lower()
-                # Lấy phần ngữ cảnh gần nhất trước dấu nháy để nhận diện câu cấm/ví dụ sai
-                local_prefix = prefix.split(",")[-1].split(";")[-1]
-                if negation_re.search(local_prefix):
-                    continue
-                qp = m.group(1)
-                tokens = [t.strip() for t in re.split(r'[-–/]', qp) if len(t.strip()) >= 2]
-                if tokens and not all(re.search(r'\b' + re.escape(t) + r'\b', all_vi) for t in tokens):
-                    valid = False
-                    break
-            if valid:
-                kept_sentences.append(sent_clean)
-
-        return " ".join(kept_sentences).strip()
 
     @staticmethod
     def _format_anti_pattern(item) -> str:
@@ -941,11 +299,11 @@ class KnowledgeDistiller:
         unchanged_entities: Optional[List[str]] = None,
         granular_stats: Optional[Dict] = None,
         cap_profile: Optional[Dict] = None,
-        max_samples: int = 260
+        max_samples: int = 260,
     ) -> Tuple[Dict[str, str], Dict, Dict, List[Dict], List[str], bool]:
         """Trả về (glossary_dict, deep_profile, cat_style, evidence_rules, anti_patterns, from_llm)."""
         self.last_ai_error = None
-        if not self.client:
+        if not self.client or not self._core:
             print("⚠️ Không tìm thấy GEMINI_API_KEY, bỏ qua bước phân tích AI.")
             return stat_candidates, {}, {}, [], [], False
 
@@ -1025,10 +383,11 @@ class KnowledgeDistiller:
                 config=types.GenerateContentConfig(
                     system_instruction=system_prompt,
                     temperature=0.1,
-                    response_mime_type="application/json"
-                )
+                    response_mime_type="application/json",
+                ),
             )
-            return self._safe_parse_json(res.text)
+            parsed_obj = self._core._safe_parse_json(res.text)
+            return parsed_obj if isinstance(parsed_obj, dict) else {}
 
         try:
             parsed = self._call_with_retry(_req)
@@ -1072,7 +431,7 @@ class KnowledgeDistiller:
             sample_lookup = {
                 (
                     self._normalize_ws(pair.get("en", "")),
-                    self._normalize_ws(pair.get("vi", ""))
+                    self._normalize_ws(pair.get("vi", "")),
                 )
                 for pair in sample_pairs
             }
@@ -1120,7 +479,7 @@ class KnowledgeDistiller:
                         "scope": scope,
                         "actionable_instruction": instruction,
                         "evidence": valid_evidence,
-                        "exceptions": exceptions
+                        "exceptions": exceptions,
                     })
                     seen_rules.add(dedupe_key)
                     if len(evidence_rules) >= 8:
@@ -1159,7 +518,7 @@ class KnowledgeDistiller:
             "tone_and_mood": "Tone & Mood",
             "pronoun_matrix": "Pronoun System",
             "lexicon_and_register": "Lexicon & Register",
-            "syntax_and_rhythm": "Syntax & Rhythm"
+            "syntax_and_rhythm": "Syntax & Rhythm",
         }
         profile_lines = []
         for key, label in profile_labels.items():
@@ -1181,7 +540,11 @@ class KnowledgeDistiller:
             if cap_profile.get("multiline_pairs"):
                 nl_desc = "giữ đúng số lượng `\\n`" if cap_profile.get("strict_newline_count", True) else "linh hoạt ngắt dòng"
                 cap_notes.append(f"ngắt dòng `{cap_profile.get('newline_style', 'escaped')}` ({nl_desc})")
-            mid_terms = [str(x.get("term", "")).strip() for x in cap_profile.get("mid_sentence_capitalized_terms", [])[:8] if isinstance(x, dict) and x.get("term")]
+            mid_terms = [
+                str(x.get("term", "")).strip()
+                for x in cap_profile.get("mid_sentence_capitalized_terms", [])[:8]
+                if isinstance(x, dict) and x.get("term")
+            ]
             if mid_terms:
                 cap_notes.append(f"giữ viết hoa Title Case cho cụm danh từ viết hoa giữa câu tiêu biểu của dự án ({', '.join(mid_terms)})")
             if cap_notes:
@@ -1189,14 +552,13 @@ class KnowledgeDistiller:
         if profile_lines:
             lines.extend(["## 1. CORE STYLE DIRECTIVES", "", *profile_lines, ""])
 
-        # Định mức độ giãn nở từ & tỷ lệ tách câu theo thể loại (từ granular_statistics)
         granular = knowledge_pack.get("granular_statistics", {})
         by_cat = granular.get("by_category", {}) if isinstance(granular, dict) else {}
         cat_labels = {
             "UI_and_Labels": "UI & Labels",
             "Item_and_Skill_Descriptions": "Item & Skill Descriptions",
             "Dialogue": "Dialogue",
-            "Lore_and_Narrative": "Lore & Narrative"
+            "Lore_and_Narrative": "Lore & Narrative",
         }
         budget_lines = [
             "- **Nguyên tắc ưu tiên:** Chất lượng, độ chính xác và sự tự nhiên quan trọng hơn độ giãn nở từ. "
@@ -1366,7 +728,7 @@ class KnowledgeDistiller:
                 final_suggested = {
                     k: v
                     for k, v in final_suggested.items()
-                    if self._term_appears_in_lines(k, cleaned_untranslated)
+                    if self.extractor.term_appears_in_lines(k, cleaned_untranslated)
                 }
             filter_stats["untranslated_lines_checked"] = len(cleaned_untranslated)
             filter_stats["glossary_dropped_no_empty_lines"] = before_cnt - len(final_suggested)
@@ -1404,6 +766,7 @@ class KnowledgeDistiller:
                 "strict_newline_count": bool(cap.get("strict_newline_count", True)),
                 "strict_special_id_case": True,
                 "strict_ui_expansion": True,
+                "repair_soft_warnings": False,
                 "strip_hallucinated_tags": True,
             },
             "translation_tuning": {

@@ -31,17 +31,17 @@ def _env_float(name: str, default: float) -> float:
 # Cấu hình chia lô động (Dynamic Token/Word Budgeting) - mọi giá trị đều ghi đè được qua .env
 MAX_WORDS_PER_BATCH = _env_int("MAX_WORDS_PER_BATCH", 400)   # Ngưỡng trọng số từ tối đa trong 1 lô (tránh timeout 504 ở các cụm Lore dài)
 MAX_LINES_PER_BATCH = _env_int("MAX_LINES_PER_BATCH", 30)    # Số dòng tối đa trong 1 lô (áp dụng khi gặp nhiều dòng UI ngắn)
-SINGLE_LORE_THRESHOLD = 65  # Dòng từ 65 từ trở lên tự động tách thành lô riêng 1 dòng
+SINGLE_LORE_THRESHOLD = _env_int("SINGLE_LORE_THRESHOLD", 120)  # Dòng thực sự dài (>= 120 từ) mới tách thành lô riêng 1 dòng để tiết kiệm Free Tier RPM/RPD
 BATCH_SIZE = MAX_LINES_PER_BATCH  # Giữ tương thích ngược nếu module khác gọi tới
 SLEEP_BETWEEN_BATCHES = _env_float("SLEEP_BETWEEN_BATCHES", 0.0)  # Giữ tương thích; pipeline song song không còn nghỉ cố định giữa các lô
 MAX_HISTORY_FILES = 5       # Số lượng bản lịch sử tối đa giữ lại trong history/ và benchmarks/
 
 # Chạy song song: các lô được gom thành "phân đoạn" liên tục, mỗi phân đoạn dịch tuần tự trong 1 luồng
 # để dòng đầu lô sau vẫn thấy bản dịch của lô trước (ngữ cảnh ctx_before).
-MAX_WORKERS = max(1, _env_int("MAX_WORKERS", 3))             # Số luồng gọi API đồng thời (mặc định 3 để hạn chế 429/503)
+MAX_WORKERS = max(1, _env_int("MAX_WORKERS", 2))             # Mặc định 2 luồng cho Free Tier để giảm đụng độ 429 RPM (tăng qua .env nếu dùng Paid Tier)
 SEGMENT_MAX_BATCHES = max(1, _env_int("SEGMENT_MAX_BATCHES", 8))  # Số lô tối đa trong 1 phân đoạn (nhỏ hơn = cân tải tốt hơn)
 CHECKPOINT_EVERY_SECONDS = _env_float("CHECKPOINT_EVERY_SECONDS", 15.0)
-API_MIN_INTERVAL = max(0.0, _env_float("API_MIN_INTERVAL", 0.25))  # Giãn nhịp tối thiểu giữa các call API (giây)
+API_MIN_INTERVAL = max(0.0, _env_float("API_MIN_INTERVAL", 0.5))  # Giãn nhịp tối thiểu giữa các call API (tự nới rộng khi gặp 429)
 FALLBACK_COOLDOWN_SECONDS = max(0.0, _env_float("FALLBACK_COOLDOWN_SECONDS", 30.0))  # Thời gian tạm ưu tiên fallback_model sau khi model chính gặp 429/503 liên tiếp
 
 # Mức "suy nghĩ" của model khi dịch. Dịch sát nghĩa không cần suy nghĩ sâu -> bật mức thấp để giảm độ trễ.

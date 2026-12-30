@@ -10,7 +10,8 @@ from fastapi.testclient import TestClient
 from google.genai.errors import APIError
 
 import app as app_mod
-from src.config import ProjectConfig, resolve_safe_path
+from src.benchmark_report import export_benchmark_html, run_feedback_patch
+from src.config import ProjectConfig, build_dynamic_batches, resolve_safe_path
 from src.gemini_core import GeminiTranslatorCore
 from src.knowledge_distiller import KnowledgeDistiller
 from src.memory_learner import MultiGameMemoryLearner
@@ -1037,6 +1038,107 @@ class TestApiAndPipeline(unittest.TestCase):
             self.assertIn(short_en, sources)
             self.assertNotIn(over_400_words_en, sources)
             self.assertNotIn(over_2000_chars_en.strip(), sources)
+
+    def test_adaptive_rpm_batch_threshold_tiered_qa_and_benchmark_report(self):
+        # 1. Adaptive RPM pacing: nới giãn nhịp khi gặp 429 và giảm dần sau chuỗi thành công
+        core = GeminiTranslatorCore(
+            api_key="dummy-key",
+            model="m-main",
+            fallback_model="m-fb",
+            min_call_interval=0.5,
+        )
+        core._note_overload("m-main", 429)
+        bumped = core._adaptive_interval
+        self.assertGreater(bumped, 0.5)
+        for _ in range(4):
+            core._note_success("m-main")
+        self.assertLess(core._adaptive_interval, bumped)
+
+        # 2. Dynamic batching với SINGLE_LORE_THRESHOLD=120: 2 đoạn 70 từ gom chung lô, đoạn 130 từ tách riêng
+        prep = UniversalTextPreprocessor()
+        df_b = pd.DataFrame({
+            "TIẾNG ANH": [
+                " ".join(["alpha"] * 70),
+                " ".join(["beta"] * 70),
+                " ".join(["gamma"] * 130),
+            ]
+        })
+        batches = build_dynamic_batches(
+            df_b,
+            [0, 1, 2],
+            "TIẾNG ANH",
+            max_words=400,
+            max_lines=30,
+            preprocessor=prep,
+            single_lore_threshold=120,
+        )
+        self.assertEqual(batches, [[0, 1], [2]])
+
+        # 3. QA 2 mức: cảnh báo mềm (UI dài) chỉ ghi nhận cảnh báo, KHÔNG đốt thêm API call repair_batch
+        post = TextPostprocessor()
+        crit, soft = post.validate_translation_tiered(
+            source_text="Load Game",
+            translated_text="Nạp lại toàn bộ dữ liệu trò chơi đã lưu",
+            category="UI",
+            preprocessor=prep,
+        )
+        self.assertEqual(crit, [])
+        self.assertEqual(len(soft), 1)
+
+        in_dir = os.path.join(self.input_root, "TieredQAGame")
+        os.makedirs(in_dir, exist_ok=True)
+        pd.DataFrame({
+            "TIẾNG ANH": ["Load Game"],
+            "TIẾNG VIỆT": [""],
+        }).to_csv(os.path.join(in_dir, "TieredQAGame.csv"), index=False, encoding="utf-8-sig")
+        proj = ProjectConfig(in_dir)
+        repair_calls = {"n": 0}
+
+        class SoftOnlyCore:
+            def translate_batch(self, batch_items, *args, **kwargs):
+                return {"0": "Nạp lại toàn bộ dữ liệu trò chơi đã lưu"}
+
+            def repair_batch(self, *args, **kwargs):
+                repair_calls["n"] += 1
+                return {}
+
+            def get_stats(self):
+                return {"calls": 1, "avg_seconds_per_call": 0.1, "retries": 0, "prompt_tokens": 5, "output_tokens": 5, "thought_tokens": 0}
+
+        with patch("src.pipeline.GeminiTranslatorCore", return_value=SoftOnlyCore()):
+            tr_res = run_translate_pipeline(proj, reset_latest=True, auto_repair_qa=True)
+        self.assertEqual(repair_calls["n"], 0)
+        self.assertEqual(tr_res["qa_warnings"], 1)
+
+        # 4. Module src.benchmark_report: xuất HTML sạch (không lỗi escape) và patch tự học
+        df_bench = pd.DataFrame({
+            "TIẾNG ANH": ["Save Game", "Exit Game"],
+            "TIẾNG VIỆT": ["Lưu Trò Chơi", "Thoát Game"],
+            "DỊCH MÁY": ["Lưu Trò Chơi", "Rời Trò Chơi"],
+        })
+        df_bench.to_csv(proj.input_csv_path, index=False, encoding="utf-8-sig")
+        bench_res = run_benchmark_pipeline(proj, include_all_rows=True)
+        latest_html, bench_html = export_benchmark_html(proj, bench_res)
+        self.assertTrue(os.path.isfile(latest_html))
+        self.assertTrue(os.path.isfile(bench_html))
+        with open(latest_html, "r", encoding="utf-8") as f:
+            html_txt = f.read()
+        self.assertIn("TieredQAGame", html_txt)
+        self.assertNotIn("__ALL_ROWS_JSON__", html_txt)
+
+        class FakeFeedbackCore:
+            def generate_json(self, *args, **kwargs):
+                return {
+                    "summary": "Lệch động từ thoát",
+                    "new_glossary_terms": {"Exit Game": "Thoát Game"},
+                    "new_rules_to_append": ["Dịch 'Exit Game' là 'Thoát Game'"],
+                }
+
+        patch_res = run_feedback_patch(proj, bench_res, auto_apply=True, api_key="dummy", core=FakeFeedbackCore())
+        self.assertEqual(patch_res["status"], "ok")
+        self.assertTrue(patch_res["applied"])
+        with open(proj.glossary_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f).get("Exit Game"), "Thoát Game")
 
 
 if __name__ == "__main__":

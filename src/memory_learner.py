@@ -5,6 +5,7 @@ import os
 import re
 import threading
 from typing import Dict, List, Optional, Tuple
+import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -244,8 +245,18 @@ class MultiGameMemoryLearner:
         for q_idx, q_text in enumerate(unique_queries):
             q_len = max(1, len(q_text.split()))
             sims = sim_matrix[q_idx]
+            cand_indices = np.flatnonzero(sims >= min_sim)
+            if cand_indices.size == 0:
+                per_query_ranked.append([])
+                continue
+            max_scan = max(800, top_k * 20 + len(excluded_set))
+            if cand_indices.size > max_scan:
+                top_part = np.argpartition(sims[cand_indices], -max_scan)[-max_scan:]
+                cand_indices = cand_indices[top_part]
+
             candidates = []
-            for mem_idx, sim in enumerate(sims):
+            for mem_idx_np in cand_indices:
+                mem_idx = int(mem_idx_np)
                 if excluded_set and str(memory_bank[mem_idx][0]).strip() in excluded_set:
                     continue
                 if mem_idx < len(self._bank_size_stats):
@@ -254,9 +265,7 @@ class MultiGameMemoryLearner:
                         max_example_chars > 0 and (en_c > max_example_chars or vi_c > max_example_chars)
                     ):
                         continue
-                sim_val = float(sim)
-                if sim_val < min_sim:
-                    continue
+                sim_val = float(sims[mem_idx])
                 mem_len = self._bank_lengths[mem_idx]
                 # Tránh kéo các nhãn UI ngắn làm nhiễu câu văn bản/hội thoại dài
                 if q_len >= 15 and mem_len <= 5 and sim_val < 0.70:

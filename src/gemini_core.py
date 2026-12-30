@@ -56,8 +56,12 @@ class GeminiTranslatorCore:
         self._thinking_cands = self._build_thinking_candidates()
         self._thinking_idx = 0
         self._next_pace_at = 0.0
+        self._adaptive_interval = self.min_call_interval
+        self._success_streak = 0
         self._primary_overload_streak = 0
         self._fallback_until = 0.0
+        self._exhausted_daily_models: set = set()
+        self._last_failed_model: str = model
         self._stats = {
             "calls": 0,
             "seconds": 0.0,
@@ -109,20 +113,59 @@ class GeminiTranslatorCore:
         return True
 
     # ------------------------------------------------------------------ pacing & cooldown
+    @staticmethod
+    def is_daily_quota_error(exc: BaseException) -> bool:
+        msg = str(exc)
+        return getattr(exc, "code", None) == 429 and (
+            "PerDay" in msg or "FreeTier" in msg or "per day" in msg.lower()
+        )
+
+    @staticmethod
+    def format_api_error(exc: BaseException, model_name: str = "") -> str:
+        """Tóm tắt lỗi Gemini API ngắn gọn, dễ đọc thay vì in nguyên JSON thô dài."""
+        code = getattr(exc, "code", None)
+        raw_msg = str(exc)
+        tag = f"[{model_name}] " if model_name else ""
+
+        if code == 429:
+            retry_match = re.search(r"Please retry in ([^\s.'\"]+)", raw_msg)
+            retry_hint = f", thử lại sau {retry_match.group(1)}" if retry_match else ""
+            if "PerDay" in raw_msg or "FreeTier" in raw_msg or "per day" in raw_msg.lower():
+                limit_m = re.search(r"limit:\s*(\d+)", raw_msg)
+                lim = f" (giới hạn {limit_m.group(1)} req/ngày)" if limit_m else ""
+                return f"Hết hạn mức ngày của model {tag}(HTTP 429{lim}{retry_hint})"
+            return f"Vượt giới hạn tốc độ gọi API {tag}(HTTP 429{retry_hint})"
+        if code == 503:
+            return f"Model {tag}đang quá tải tạm thời (HTTP 503 UNAVAILABLE)"
+        if code == 504:
+            return f"Model {tag}phản hồi quá thời gian chờ (HTTP 504)"
+        if code in (401, 403):
+            return f"Lỗi xác thực/quyền truy cập API key (HTTP {code})"
+        if code:
+            return f"Lỗi Gemini API {tag}(HTTP {code})"
+        return f"{type(exc).__name__}: {raw_msg[:180]}"
+
     def _acquire_pace_slot(self) -> None:
-        """Giãn nhịp nhẹ giữa các request từ nhiều luồng để hạn chế nổ 429 cùng lúc."""
-        if self.min_call_interval <= 0:
-            return
+        """Giãn nhịp động giữa các request từ nhiều luồng để hạn chế nổ 429 cùng lúc."""
         with self._lock:
+            interval = self._adaptive_interval
+            if interval <= 0 and self._next_pace_at <= time.monotonic():
+                return
             now = time.monotonic()
             scheduled = max(now, self._next_pace_at)
-            self._next_pace_at = scheduled + self.min_call_interval
+            self._next_pace_at = scheduled + interval
             wait = scheduled - now
         if wait > 0:
             time.sleep(wait)
 
     def _choose_initial_model(self) -> str:
         with self._lock:
+            if (
+                self.model in self._exhausted_daily_models
+                and self.fallback_model
+                and self.fallback_model not in self._exhausted_daily_models
+            ):
+                return self.fallback_model
             if (
                 self.fallback_model
                 and self.fallback_model != self.model
@@ -131,22 +174,42 @@ class GeminiTranslatorCore:
                 return self.fallback_model
             return self.model
 
-    def _note_overload(self, used_model: str, code: Optional[int]) -> None:
-        if code not in OVERLOAD_CODES or not self.fallback_model or self.fallback_model == self.model:
-            return
-        if used_model != self.model or self.fallback_cooldown_seconds <= 0:
-            return
+    def _note_overload(self, used_model: str, code: Optional[int], exc: Optional[BaseException] = None) -> None:
+        now = time.monotonic()
         with self._lock:
+            if code == 429:
+                if exc is not None and self.is_daily_quota_error(exc):
+                    self._exhausted_daily_models.add(used_model)
+                else:
+                    # Adaptive RPM pacing: nới giãn nhịp khi dính 429 và đẩy lùi slot chung nếu có Retry-After
+                    self._success_streak = 0
+                    self._adaptive_interval = min(10.0, max(self.min_call_interval * 2.0, self._adaptive_interval * 1.5 + 0.5))
+                    headers = getattr(getattr(exc, "response", None), "headers", None) if exc is not None else None
+                    if headers is not None:
+                        try:
+                            ra = float(headers.get("retry-after"))
+                            self._next_pace_at = max(self._next_pace_at, now + min(ra, 30.0))
+                        except (TypeError, ValueError):
+                            pass
+
+            if code not in OVERLOAD_CODES or not self.fallback_model or self.fallback_model == self.model:
+                return
+            if used_model != self.model or self.fallback_cooldown_seconds <= 0:
+                return
             self._primary_overload_streak += 1
             if self._primary_overload_streak >= 2:
-                now = time.monotonic()
                 if now >= self._fallback_until:
                     self._stats["cooldown_switches"] += 1
                 self._fallback_until = now + self.fallback_cooldown_seconds
 
     def _note_success(self, used_model: str) -> None:
-        if used_model == self.model:
-            with self._lock:
+        with self._lock:
+            if self._adaptive_interval > self.min_call_interval:
+                self._success_streak += 1
+                if self._success_streak >= 4:
+                    self._adaptive_interval = max(self.min_call_interval, round(self._adaptive_interval * 0.8, 3))
+                    self._success_streak = 0
+            if used_model == self.model:
                 self._primary_overload_streak = 0
                 self._fallback_until = 0.0
 
@@ -199,11 +262,21 @@ class GeminiTranslatorCore:
                 pass
         return wait
 
-    def _call_with_retry(self, request_builder, max_retries: int = 5):
+    def _call_with_retry(
+        self,
+        request_builder,
+        max_retries: int = 5,
+        alternate_models: bool = False,
+        log_all_retries: bool = False,
+        sleep_fn=None,
+    ):
         delay = 5.0
         current_model = self._choose_initial_model()
+        exhausted_models = set()
+        _sleep = sleep_fn or time.sleep
         for attempt in range(max_retries):
             self._acquire_pace_slot()
+            last_model = current_model
             try:
                 result = request_builder(current_model)
                 self._note_success(current_model)
@@ -217,21 +290,37 @@ class GeminiTranslatorCore:
                 # Không thử lại nếu lỗi do API key hoặc tham số sai (400, 401, 403, 404)
                 if code in NON_RETRYABLE_CODES:
                     raise
-                self._note_overload(current_model, code)
+                if self.is_daily_quota_error(e):
+                    exhausted_models.add(current_model)
+                self._note_overload(current_model, code, e)
                 if attempt >= max_retries - 1:
+                    self._last_failed_model = last_model
                     raise
 
-                if self.fallback_model and current_model != self.fallback_model:
+                other_model = self.fallback_model if current_model == self.model else self.model
+                if alternate_models:
+                    if other_model and other_model not in exhausted_models:
+                        current_model = other_model
+                    elif current_model in exhausted_models and other_model:
+                        current_model = other_model
+                elif self.fallback_model and current_model != self.fallback_model:
                     if code in OVERLOAD_CODES or attempt >= 1:
                         current_model = self.fallback_model
+
+                if current_model in exhausted_models and all(
+                    m in exhausted_models for m in (self.model, self.fallback_model) if m
+                ):
+                    self._last_failed_model = last_model
+                    raise
+
                 err_label = f"HTTP {code}" if code else type(e).__name__
                 wait = self._retry_wait(e, delay)
-                # Ẩn bớt log retry ở 2 lần thử đầu để tập trung hiển thị tiến độ lô; chỉ cảnh báo từ lần 3
-                if attempt >= 2:
-                    print(f"\n⚠️ API bận ({err_label}), đang thử lại lần {attempt + 2}/{max_retries} sau {wait:.0f}s với [{current_model}]...")
+                if log_all_retries or attempt >= 2:
+                    prefix = "⚠️ Gemini API bận" if log_all_retries else "\n⚠️ API bận"
+                    print(f"{prefix} ({err_label}), đang thử lại lần {attempt + 2}/{max_retries} sau {wait:.0f}s với [{current_model}]...")
                 with self._lock:
                     self._stats["retries"] += 1
-                time.sleep(wait)
+                _sleep(wait)
                 delay = min(delay * 2, 40)
 
     def generate_json(

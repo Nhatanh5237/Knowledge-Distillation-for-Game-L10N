@@ -434,49 +434,51 @@ def run_translate_pipeline(
         ex_max_words = max(1, int(translation_tuning.get("max_example_words", 400)))
         ex_max_chars = max(1, int(translation_tuning.get("max_example_chars", 2000)))
         strip_halluc_tags = bool(qa_cfg.get("strip_hallucinated_tags", True))
+        repair_soft_warnings = bool(qa_cfg.get("repair_soft_warnings", False))
         runtime_meta = dict(proj.meta or {})
         if translation_tuning:
             runtime_meta["_translation_tuning"] = translation_tuning
 
         def translate_one(batch_indices: List[int]) -> Dict[int, Any]:
-            with cpu_lock:
-                batch_payload = []
-                batch_en_raw = []
-                tag_maps: Dict[str, Dict[str, str]] = {}
-                item_cats: Dict[str, str] = {}
-                masked_sources: Dict[str, str] = {}
-                line_glossaries: Dict[str, Dict[str, str]] = {}
-                for idx in batch_indices:
-                    item_key = str(idx)
-                    en_raw = str(src_l[idx])
-                    cat = preprocessor.classify_category(en_raw)
-                    masked_en, t_map = preprocessor.mask_tags(en_raw, preserve_semantic=True)
-                    tag_maps[item_key] = t_map
-                    item_cats[item_key] = cat
-                    masked_sources[item_key] = masked_en
-                    line_glossaries[item_key] = learner.get_matched_glossary([en_raw])
-                    batch_en_raw.append(en_raw)
-                    batch_payload.append({"id": item_key, "cat": cat, "text": masked_en})
+            batch_payload = []
+            batch_en_raw = []
+            tag_maps: Dict[str, Dict[str, str]] = {}
+            item_cats: Dict[str, str] = {}
+            masked_sources: Dict[str, str] = {}
+            line_glossaries: Dict[str, Dict[str, str]] = {}
+            for idx in batch_indices:
+                item_key = str(idx)
+                en_raw = str(src_l[idx])
+                cat = preprocessor.classify_category(en_raw)
+                masked_en, t_map = preprocessor.mask_tags(en_raw, preserve_semantic=True)
+                tag_maps[item_key] = t_map
+                item_cats[item_key] = cat
+                masked_sources[item_key] = masked_en
+                line_glossaries[item_key] = learner.get_matched_glossary([en_raw])
+                batch_en_raw.append(en_raw)
+                batch_payload.append({"id": item_key, "cat": cat, "text": masked_en})
 
-                raw_style_examples = learner.retrieve_style_examples(
-                    batch_en_raw,
-                    memory_bank,
-                    top_k=ex_top_k,
-                    min_sim=ex_min_sim,
-                    exclude_sources=set(batch_en_raw) if eval_blind_mode else None,
-                    max_example_words=ex_max_words,
-                    max_example_chars=ex_max_chars,
+            # Truy xuất TF-IDF chạy song song bên ngoài cpu_lock (chỉ đọc ma trận cache)
+            raw_style_examples = learner.retrieve_style_examples(
+                batch_en_raw,
+                memory_bank,
+                top_k=ex_top_k,
+                min_sim=ex_min_sim,
+                exclude_sources=set(batch_en_raw) if eval_blind_mode else None,
+                max_example_words=ex_max_words,
+                max_example_chars=ex_max_chars,
+            )
+            style_examples = []
+            for ex in raw_style_examples:
+                m_en, m_vi = preprocessor.mask_example_pair(
+                    ex["source"], ex["human_translation"], preserve_semantic=True
                 )
-                style_examples = []
-                for ex in raw_style_examples:
-                    m_en, m_vi = preprocessor.mask_example_pair(
-                        ex["source"], ex["human_translation"], preserve_semantic=True
-                    )
-                    style_examples.append({"source": m_en, "human_translation": m_vi})
+                style_examples.append({"source": m_en, "human_translation": m_vi})
 
-                matched_glossary = learner.get_matched_glossary(batch_en_raw)
+            matched_glossary = learner.get_matched_glossary(batch_en_raw)
 
-                first_idx, last_idx = batch_indices[0], batch_indices[-1]
+            first_idx, last_idx = batch_indices[0], batch_indices[-1]
+            with cpu_lock:
                 ctx_before = []
                 for i in range(max(0, first_idx - 3), first_idx):
                     ref_vi = _ref(i)
@@ -484,10 +486,10 @@ def run_translate_pipeline(
                         m_src, m_ref = preprocessor.mask_example_pair(str(src_l[i]), ref_vi, preserve_semantic=True)
                         ctx_before.append(f"{m_src} => {m_ref}")
 
-                ctx_after = []
-                for i in range(last_idx + 1, min(len(src_l), last_idx + 3)):
-                    m_next, _ = preprocessor.mask_tags(str(src_l[i]), preserve_semantic=True)
-                    ctx_after.append(m_next)
+            ctx_after = []
+            for i in range(last_idx + 1, min(len(src_l), last_idx + 3)):
+                m_next, _ = preprocessor.mask_tags(str(src_l[i]), preserve_semantic=True)
+                ctx_after.append(m_next)
 
             def _call(items, meta_override=None):
                 return core.translate_batch(
@@ -516,43 +518,43 @@ def run_translate_pipeline(
                     if is_auth_error(e):
                         raise
 
-            # Hậu kiểm QA trên CPU và chạy tối đa 1 lượt sửa có mục tiêu cho các dòng vi phạm
-            draft_state: Dict[int, Tuple[str, bool, List[str], str]] = {}
+            # Hậu kiểm QA 2 mức trên CPU: chỉ kích hoạt repair_batch cho lỗi nghiêm trọng (hoặc khi bật repair_soft_warnings)
+            draft_state: Dict[int, Tuple[str, bool, List[str], List[str]]] = {}
             repair_candidates: List[Dict[str, Any]] = []
-            with cpu_lock:
-                for idx in batch_indices:
-                    item_key = str(idx)
-                    raw_draft = str(translated_map.get(item_key, "") or "").strip()
-                    final_vi, missing_tags = postprocessor.unmask_and_repair_checked(raw_draft, tag_maps[item_key])
-                    if not final_vi:
-                        continue
-                    final_vi = postprocessor.normalize_newlines(str(src_l[idx]), final_vi)
-                    if strip_halluc_tags:
-                        final_vi = postprocessor.strip_hallucinated_tags(str(src_l[idx]), final_vi)
-                    final_vi = postprocessor.sanitize_short_ui_period(
-                        str(src_l[idx]), final_vi, item_cats[item_key], preprocessor
-                    )
-                    issues = postprocessor.validate_translation(
-                        source_text=str(src_l[idx]),
-                        translated_text=final_vi,
-                        matched_glossary=line_glossaries[item_key],
-                        missing_tags=missing_tags,
-                        category=item_cats[item_key],
-                        preprocessor=preprocessor,
-                        allowed_unchanged=unchanged_allowed,
-                        qa_config=qa_cfg,
-                    )
-                    draft_state[idx] = (final_vi, bool(missing_tags), issues, raw_draft)
-                    if issues and auto_repair_qa:
-                        repair_candidates.append({
-                            "id": item_key,
-                            "cat": item_cats[item_key],
-                            "source": masked_sources[item_key],
-                            "draft": raw_draft,
-                            "issues": issues,
-                        })
+            for idx in batch_indices:
+                item_key = str(idx)
+                raw_draft = str(translated_map.get(item_key, "") or "").strip()
+                final_vi, missing_tags = postprocessor.unmask_and_repair_checked(raw_draft, tag_maps[item_key])
+                if not final_vi:
+                    continue
+                final_vi = postprocessor.normalize_newlines(str(src_l[idx]), final_vi)
+                if strip_halluc_tags:
+                    final_vi = postprocessor.strip_hallucinated_tags(str(src_l[idx]), final_vi)
+                final_vi = postprocessor.sanitize_short_ui_period(
+                    str(src_l[idx]), final_vi, item_cats[item_key], preprocessor
+                )
+                critical_issues, soft_warnings = postprocessor.validate_translation_tiered(
+                    source_text=str(src_l[idx]),
+                    translated_text=final_vi,
+                    matched_glossary=line_glossaries[item_key],
+                    missing_tags=missing_tags,
+                    category=item_cats[item_key],
+                    preprocessor=preprocessor,
+                    allowed_unchanged=unchanged_allowed,
+                    qa_config=qa_cfg,
+                )
+                all_issues = critical_issues + soft_warnings
+                draft_state[idx] = (final_vi, bool(missing_tags), critical_issues, all_issues)
+                needs_repair = bool(critical_issues) or (repair_soft_warnings and bool(soft_warnings))
+                if needs_repair and auto_repair_qa:
+                    repair_candidates.append({
+                        "id": item_key,
+                        "cat": item_cats[item_key],
+                        "source": masked_sources[item_key],
+                        "draft": raw_draft,
+                        "issues": critical_issues if not repair_soft_warnings else all_issues,
+                    })
 
-                # Nếu dòng nào mất toàn bộ hoặc sửa được qua repair_batch
             repaired_map: Dict[str, str] = {}
             if repair_candidates and auto_repair_qa and not stop_evt.is_set():
                 try:
@@ -567,39 +569,40 @@ def run_translate_pipeline(
                         raise
 
             results: Dict[int, Any] = {}
-            with cpu_lock:
-                for idx, (final_vi, warn_tag, old_issues, _) in draft_state.items():
-                    item_key = str(idx)
-                    was_repaired = False
-                    if item_key in repaired_map and repaired_map[item_key]:
-                        cand_vi, cand_missing = postprocessor.unmask_and_repair_checked(
-                            repaired_map[item_key], tag_maps[item_key]
+            for idx, (final_vi, warn_tag, old_critical, old_all) in draft_state.items():
+                item_key = str(idx)
+                was_repaired = False
+                if item_key in repaired_map and repaired_map[item_key]:
+                    cand_vi, cand_missing = postprocessor.unmask_and_repair_checked(
+                        repaired_map[item_key], tag_maps[item_key]
+                    )
+                    if cand_vi:
+                        cand_vi = postprocessor.normalize_newlines(str(src_l[idx]), cand_vi)
+                        if strip_halluc_tags:
+                            cand_vi = postprocessor.strip_hallucinated_tags(str(src_l[idx]), cand_vi)
+                        cand_vi = postprocessor.sanitize_short_ui_period(
+                            str(src_l[idx]), cand_vi, item_cats[item_key], preprocessor
                         )
-                        if cand_vi:
-                            cand_vi = postprocessor.normalize_newlines(str(src_l[idx]), cand_vi)
-                            if strip_halluc_tags:
-                                cand_vi = postprocessor.strip_hallucinated_tags(str(src_l[idx]), cand_vi)
-                            cand_vi = postprocessor.sanitize_short_ui_period(
-                                str(src_l[idx]), cand_vi, item_cats[item_key], preprocessor
-                            )
-                            new_issues = postprocessor.validate_translation(
-                                source_text=str(src_l[idx]),
-                                translated_text=cand_vi,
-                                matched_glossary=line_glossaries[item_key],
-                                missing_tags=cand_missing,
-                                category=item_cats[item_key],
-                                preprocessor=preprocessor,
-                                allowed_unchanged=unchanged_allowed,
-                                qa_config=qa_cfg,
-                            )
-                            if len(new_issues) < len(old_issues):
-                                final_vi = cand_vi
-                                warn_tag = bool(cand_missing)
-                                old_issues = new_issues
-                                was_repaired = True
+                        new_critical, new_soft = postprocessor.validate_translation_tiered(
+                            source_text=str(src_l[idx]),
+                            translated_text=cand_vi,
+                            matched_glossary=line_glossaries[item_key],
+                            missing_tags=cand_missing,
+                            category=item_cats[item_key],
+                            preprocessor=preprocessor,
+                            allowed_unchanged=unchanged_allowed,
+                            qa_config=qa_cfg,
+                        )
+                        new_all = new_critical + new_soft
+                        if (len(new_critical), len(new_all)) < (len(old_critical), len(old_all)):
+                            final_vi = cand_vi
+                            warn_tag = bool(cand_missing)
+                            old_all = new_all
+                            was_repaired = True
 
+                with cpu_lock:
                     overlay[idx] = final_vi
-                    results[idx] = (final_vi, warn_tag, len(old_issues) > 0, was_repaired)
+                results[idx] = (final_vi, warn_tag, len(old_all) > 0, was_repaired)
             return results
 
         def translate_resilient(batch_indices: List[int]):
